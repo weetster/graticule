@@ -1,0 +1,407 @@
+# Graticule — Design
+
+> Configuration resolved by coordinates.
+
+Status: draft · Last updated: 2026-11-25
+
+## 1. Problem
+
+Most configuration libraries (Dynaconf, pydantic-settings, Hydra, Django settings) model variation along
+one axis — usually "environment" — plus a linear stack of sources where later layers override earlier
+ones. Real systems vary along several independent axes at once:
+
+- **env**: staging, production
+- **site**: on-premises, cloud
+- **connection**: through a pooler, direct
+- **component**: worker, manager, migrator
+
+A value such as a database hostname or username can depend on any combination of these. With linear
+layering there is no way to say "pooler connections in the cloud use this host" once and have it apply
+across every environment and component. Teams end up with one of:
+
+- Combinatorial key names (`PROD_CLOUD_POOLER_HOST`) and heavy duplication.
+- Application code full of nested `if`/`else` that computes the value. There is always exactly one
+  correct answer, but the logic is hard to read, hard to audit, and encodes precedence implicitly
+  through statement order.
+
+Graticule replaces that logic with declarative rules over a finite, N-dimensional space, and makes the
+precedence explicit, checkable, and explainable.
+
+## 2. Goals and non-goals
+
+### Goals
+
+1. **Selection by coordinates.** The caller states where it is and what it wants; the library selects
+   exactly one value for a key.
+2. **No implicit precedence.** No numeric weights, no dimension ordering, no "last file wins." The only
+   precedence is specificity (§5).
+3. **Ambiguity is an error.** If two rules could both apply and neither is more specific, the author
+   must resolve it explicitly.
+4. **Exhaustive static checking.** Because dimensions are finite, the whole space can be verified in CI:
+   no gaps, no ambiguities, no dead rules.
+5. **Traceability.** For any key and query, explain which rule won and why every other rule lost.
+6. **Secrets stay out of the engine.** Values may be references resolved by pluggable, user-supplied
+   resolvers after selection.
+7. **Small, dependency-free core.** Pure Python ≥ 3.11. File formats and resolvers are adapters.
+
+### Non-goals (v1)
+
+- **Composition.** A value is selected, never assembled from parts of several rules. (No string
+  interpolation across keys, no deep-merging of dicts.)
+- **Source layering.** Graticule does not read environment variables, files, or remote stores by itself
+  beyond optional loaders. It is not a Dynaconf replacement for general settings.
+- **Integration with Dynaconf or any other config library.** Graticule is fully independent.
+- **Secret management.** Graticule defines the resolver interface; it ships no vault clients in core.
+- **Unbounded dimensions.** Every dimension has a declared, finite set of values.
+
+## 3. Concepts
+
+| Term | Meaning |
+|---|---|
+| **Dimension** | A named axis with a finite set of values, e.g. `env ∈ {staging, production}`. |
+| **Space** | The Cartesian product of all dimensions. Each point is a **cell**. |
+| **Key** | A named setting, e.g. `db.host`. Each key has its own independent rule set. |
+| **Rule** | `(key, when, value)`. `when` is a partial assignment of dimensions to values. |
+| **Query** | A full assignment: one value for every dimension. Identifies exactly one cell. |
+| **Ambient dimension** | A fact about the running process (e.g. `env`, `site`), bound once at startup. |
+| **Declared dimension** | Chosen by the caller per lookup (e.g. `component`, `connection`). |
+| **Reference** | A value that names something to fetch later, e.g. `vault:secret/db#password`. |
+| **Resolver** | User-supplied code that turns a reference into a real value. |
+
+A rule **matches** a query when every condition in its `when` equals the query's value for that
+dimension. A rule with an empty `when` matches every query — it is the key's default.
+
+## 4. Configuration format
+
+The core operates on plain Python data structures; file formats are loaders. YAML is the primary
+format in examples (TOML handles lists of tables awkwardly; JSON lacks comments).
+
+```yaml
+dimensions:
+  env:        { values: [staging, production], ambient: true }
+  site:       { values: [onprem, cloud],       ambient: true }
+  connection: { values: [pooler, direct] }
+  component:  { values: [worker, manager, migrator] }
+
+keys:
+  db.user:
+    - when: {}
+      value: app_ro
+    - when: { component: manager }
+      value: app_rw
+    - when: { component: migrator, env: production }
+      value: app_owner
+    - when: { component: migrator, env: staging }
+      value: app_owner_staging
+
+  db.host:
+    - when: { site: onprem }
+      value: db01.corp
+    - when: { site: cloud }
+      value: db.cloud.internal
+    - when: { site: cloud, connection: pooler }
+      value: pgbouncer.cloud.internal
+
+  db.password:
+    - when: { component: worker }
+      value: { ref: "vault:secret/data/db/app_ro#password" }
+    - when: { component: manager }
+      value: { ref: "vault:secret/data/db/app_rw#password" }
+    - when: { component: migrator }
+      value: { ref: "vault:secret/data/db/owner#password" }
+```
+
+### Load-time validation
+
+Loading fails (with all problems reported at once, not just the first) if:
+
+- A `when` names an unknown dimension or a value outside that dimension's set.
+- Two rules for the same key have identical `when` clauses.
+- A value is malformed (e.g. a `ref` mapping with extra keys).
+
+Values are opaque: strings, numbers, booleans, lists, and mappings are returned as written. A mapping
+whose only key is `ref` is a reference. To express a literal mapping that happens to have a single
+`ref` key, wrap it: `{ literal: { ref: ... } }`.
+
+## 5. Resolution
+
+Resolution for a key and a query:
+
+1. **Collect** every rule for the key whose `when` matches the query.
+2. **Reduce to maximal rules.** Rule A **dominates** rule B when `when(A)` is a strict superset of
+   `when(B)` (as sets of `dimension = value` pairs). Discard every matching rule dominated by another
+   matching rule.
+3. **Decide:**
+   - Zero matching rules → `UndefinedError` (a gap).
+   - Exactly one maximal rule → that rule wins.
+   - More than one maximal rule → `AmbiguityError`, naming the competing rules and the cell.
+4. **Dereference.** If the winning value is a reference, pass it to the resolver for its scheme (§8).
+
+Because all matching rules agree with the query, domination among them reduces to comparing which
+dimensions they constrain. Specificity is therefore a **partial order**, not a score. This is the same
+rule Bazel uses for `select()`: among multiple matches, one must be a specialization of all the others.
+
+### Why not weights or dimension priority
+
+Weighted or ordered precedence (CSS specificity scores, Hiera's hierarchy order, `if`/`else` order)
+always produces *an* answer, which is exactly the problem: overlapping rules are silently decided by an
+incidental ordering. Graticule treats an unresolved overlap as a mistake in the configuration and asks
+the author to state the answer for the intersection:
+
+```yaml
+# These overlap at {env: production, site: cloud, connection: pooler}:
+- when: { env: production, connection: pooler }
+  value: a
+- when: { site: cloud, connection: pooler }
+  value: b
+# Resolution: add a rule for the intersection, which dominates both.
+- when: { env: production, site: cloud, connection: pooler }
+  value: b
+```
+
+### Ambiguity with equal values
+
+If two maximal rules carry the same value, the result is still reported as ambiguous. The values may
+diverge later, and `explain()` could not honestly name a single winner. (Open question §12.1.)
+
+## 6. Ambient and declared dimensions
+
+Dimensions are marked `ambient: true` in the schema. Ambient values are supplied once, when the engine
+is constructed; declared values are supplied per lookup.
+
+```python
+g = Graticule.load("graticule.yaml", ambient={"env": "production", "site": "cloud"})
+
+g.resolve("db.host", component="worker", connection="pooler")
+# -> "pgbouncer.cloud.internal"
+```
+
+Rules:
+
+- Construction fails if any ambient dimension is missing or extra.
+- A lookup fails if it omits a declared dimension (`IncompleteQueryError`) — there is no silent default
+  for a coordinate.
+- A lookup fails if it tries to set an ambient dimension (`AmbientOverrideError`). A staging process
+  cannot accidentally ask for production values.
+- For tests and tooling, `Graticule.load(..., ambient=None)` produces an **unbound** engine where every
+  dimension is declared. `check()` and `explain()` work on either.
+
+Graticule does not decide where ambient values come from. A small helper maps environment variables:
+
+```python
+ambient = graticule.ambient_from_env({"env": "APP_ENV", "site": "APP_SITE"})
+```
+
+### Binding
+
+Components usually know their identity once. `bind()` returns a view with some declared dimensions
+fixed:
+
+```python
+worker = g.bind(component="worker")
+worker.resolve("db.user", connection="direct")   # -> "app_ro"
+```
+
+A bound view cannot rebind a dimension it already fixed.
+
+## 7. Static checking
+
+Since every dimension is finite, the space can be checked by brute force: resolve every key at every
+cell. For realistic sizes (tens to low thousands of cells × tens of keys) this is instantaneous, and
+brute force is easier to trust than clever pairwise analysis.
+
+```python
+report = g.check()
+report.ok            # bool
+report.gaps          # [(key, cell)]               no rule matches
+report.ambiguities   # [(key, cell, [rules])]      several maximal rules
+report.dead_rules    # [(key, rule)]               never wins in any cell
+report.unknown_schemes  # [(key, rule, scheme)]    no resolver registered
+report.invalid_refs  # [(key, rule, error)]        resolver.validate() rejected it
+```
+
+- On a bound engine, `check()` covers only the cells consistent with the ambient values. On an unbound
+  engine it covers the whole space. `check(env="production")` restricts to a slice.
+- `check()` never calls `Resolver.resolve()` and needs no credentials, so it runs in CI.
+- Reports collapse repetitive results (e.g. a gap across every `component` value is reported once as a
+  region, not once per cell).
+- A CLI wraps it: `graticule check graticule.yaml` exits non-zero on failure.
+
+Dead rules are warnings by default, since a rule kept for documentation is sometimes intentional.
+Gaps and ambiguities are errors.
+
+### Optional keys
+
+By default a gap is an error. A key may declare that it is intentionally undefined in some region
+(open question §12.2).
+
+## 8. References and resolvers
+
+Selection and dereferencing are separate steps. The engine selects a value; if it is a reference, the
+resolver registered for its scheme fetches the real value.
+
+```python
+from typing import Any, Protocol
+
+class Resolver(Protocol):
+    scheme: str            # e.g. "vault"
+    sensitive: bool        # default True: results are wrapped in Secret
+
+    def resolve(self, ref: Ref, query: Query) -> Any: ...
+    def validate(self, ref: Ref) -> None: ...   # optional; static, no I/O; raise to reject
+```
+
+- **`Ref`** holds the scheme and the rest of the string (`vault:secret/data/db/app_rw#password` →
+  scheme `vault`, path `secret/data/db/app_rw#password`). How the path is interpreted is entirely up to
+  the resolver.
+- **The query is passed to the resolver.** A resolver can choose a vault role or auth method from
+  `component` and `env`, so a worker authenticates as a worker.
+- **Caching, TTLs, leases, and rotation belong to the resolver.** Graticule may ship an optional
+  `cached(resolver, ttl=...)` wrapper, but the core does not cache.
+- **Errors** from a resolver are wrapped in `ResolverError`, which carries the key, the rule, and the
+  reference (never the value).
+
+### Registration
+
+Explicit registration is the primary mechanism:
+
+```python
+g = Graticule.load("graticule.yaml", ambient=..., resolvers=[HvacResolver(client)])
+```
+
+Third-party packages (e.g. `graticule-hvac`, `graticule-aws-secrets`) may also advertise resolvers via
+the `graticule.resolvers` entry-point group. Discovery is opt-in (`discover_resolvers=True`) so that
+installing a package never silently changes behavior. Two resolvers claiming the same scheme is an
+error.
+
+### Redaction
+
+Values from sensitive resolvers are returned wrapped in `Secret`, whose `repr`/`str` are masked;
+`secret.reveal()` returns the underlying value. `explain()` and `check()` show references, never
+resolved values.
+
+### Example resolver (user code, not part of graticule)
+
+```python
+import hvac
+
+class HvacResolver:
+    scheme = "vault"
+    sensitive = True
+
+    def __init__(self, client: hvac.Client):
+        self.client = client
+
+    def validate(self, ref):
+        if "#" not in ref.path:
+            raise ValueError("vault refs must be 'path#field'")
+
+    def resolve(self, ref, query):
+        path, field = ref.path.split("#", 1)
+        data = self.client.secrets.kv.v2.read_secret_version(path=path.removeprefix("secret/data/"))
+        return data["data"]["data"][field]
+```
+
+## 9. Explaining
+
+```python
+print(g.explain("db.host", component="worker", connection="pooler"))
+```
+
+```
+db.host @ {env: production, site: cloud, connection: pooler, component: worker}
+  = "pgbouncer.cloud.internal"
+
+  WON      {site: cloud, connection: pooler}      graticule.yaml:24
+  BEATEN   {site: cloud}                          graticule.yaml:22   (less specific than winner)
+  NO MATCH {site: onprem}                         graticule.yaml:20   (site is cloud)
+```
+
+`explain()` returns a structured object (winner, beaten rules, non-matching rules with the excluding
+dimension, source locations); the text above is its `__str__`. For an ambiguous cell it lists every
+maximal rule. It never dereferences references. A CLI form is
+`graticule explain graticule.yaml db.host env=production site=cloud ...`.
+
+## 10. Python API sketch
+
+```python
+class Graticule:
+    @classmethod
+    def load(cls, source, *, ambient=None, resolvers=(), discover_resolvers=False) -> "Graticule": ...
+    @classmethod
+    def from_dict(cls, data, *, ambient=None, resolvers=(), discover_resolvers=False) -> "Graticule": ...
+
+    def resolve(self, key: str, **declared) -> Any: ...
+    def bind(self, **declared) -> "Graticule": ...
+    def explain(self, key: str, **declared) -> Explanation: ...
+    def check(self, **slice) -> CheckReport: ...
+
+    @property
+    def dimensions(self) -> Mapping[str, Dimension]: ...
+    @property
+    def keys(self) -> Sequence[str]: ...
+```
+
+Errors all derive from `GraticuleError`:
+
+- `SchemaError` (load-time validation; holds a list of problems)
+- `UndefinedError`, `AmbiguityError` (resolution)
+- `IncompleteQueryError`, `UnknownDimensionError`, `AmbientOverrideError` (bad queries)
+- `UnknownKeyError`
+- `ResolverError`, `UnknownSchemeError` (dereferencing)
+
+Engines are immutable after load and safe to share across threads. Resolver thread safety is the
+resolver's responsibility.
+
+## 11. Future extensions
+
+These are deliberately out of v1, and the v1 design should not preclude them.
+
+- **Set conditions.** `when: { env: [staging, production] }`. Each rule then covers a box (orthotope)
+  in the space, and domination generalizes to strict box containment — still a per-dimension subset
+  check. The partial order and the checker are unchanged in spirit.
+- **Grouping as syntax.** One `when` block setting several keys, expanded at load time into one rule
+  per key. Resolution and `explain()` stay per key. Typical use: a connection profile where host, port,
+  and sslmode change together.
+  ```yaml
+  - when: { site: cloud, connection: pooler }
+    set:
+      db.host: pgbouncer.cloud.internal
+      db.port: 6432
+      db.sslmode: require
+  ```
+- **Async resolvers.** An `AsyncResolver` protocol and `await g.aresolve(...)`.
+- **Typed keys.** Declare a key's type in the schema and validate every rule's value at load time.
+- **Multiple files.** Splitting dimensions and keys across files, merged at load with duplicate
+  detection. (Not layering: a duplicate `when` for the same key is still an error.)
+- **Export.** Render the resolved values for one cell as environment variables or a flat file, for
+  tools that cannot call Python.
+
+## 12. Open questions
+
+1. **Ambiguity with identical values.** Strict (current proposal) or allowed? Strict is simpler to
+   explain and safer as values change; lenient reduces boilerplate.
+2. **Intentional gaps.** How should a key say "undefined here"? Options: a key-level `defined_when`
+   region, an explicit `value: !undefined` sentinel rule, or `required: false` plus `resolve(...,
+   default=...)`. A sentinel rule keeps it inside the same specificity model, which is appealing.
+3. **Dimension values beyond strings.** Are booleans or integers worth supporting, or are string
+   enums enough?
+4. **Should ambient-ness live in the schema?** It documents intent and lets `check()` reason about
+   slices, but a dimension may be ambient in production and declared in a test harness. The unbound
+   engine (§6) covers the test case; is that enough?
+5. **Distribution name.** `graticule` appeared unclaimed on PyPI as of 2026-11-25; reserve it with a
+   placeholder release.
+
+## 13. Prior art
+
+- **Puppet Hiera** and its Python ports (`hyera`, `phiera`, `piera`): context-keyed lookup, but
+  precedence comes from the order of the hierarchy.
+- **settingscascade** (Python): most-specific selector wins, using CSS-style specificity scores rather
+  than a partial order; overlaps are decided, not reported.
+- **Bazel `select()`**: the same strict-superset specialization rule Graticule uses, with ambiguity
+  treated as an error.
+- **CSS cascade**: specificity, but scored and ordered.
+- **Feature-flag targeting** (LaunchDarkly and similar): rule-based selection over attributes, but
+  ordered first-match rules and a runtime service.
+- **CUE**: lattice-based unification of constraints; far more general, and composition rather than
+  selection.
