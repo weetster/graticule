@@ -9,3 +9,6 @@ All notable changes to this project are documented here. The format is based on
 ### Added
 
 - Project scaffolding: packaging, Apache-2.0 license, DCO contribution policy, Code of Conduct.
+- CI on Python 3.11–3.15 (Linux, macOS, Windows), and a release workflow publishing to PyPI
+  with Trusted Publishing and PEP 740 attestations.
+- Security policy.

@@ -55,6 +55,8 @@ default-groups = ["dev"]
 # Version comes from the latest git tag (e.g. v0.1.0); untagged commits get a dev version.
 [tool.hatch.version]
 source = "vcs"
+# No "+g<hash>" suffix on dev builds: PyPI and TestPyPI reject local versions.
+raw-options = { local_scheme = "no-local-version" }
 
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md"]
