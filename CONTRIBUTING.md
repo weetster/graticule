@@ -76,6 +76,8 @@ To auto-format and fix lint issues: `uv run ruff format . && uv run ruff check -
 
 ## Reporting security issues
 
-Please do not report security vulnerabilities in public issues. Use GitHub's
-[private vulnerability reporting](https://github.com/weetster/graticule/security/advisories/new)
-instead.
+Please do not report security vulnerabilities in public issues. See [SECURITY.md](SECURITY.md).
+
+## Releases
+
+Maintainers: see [RELEASING.md](RELEASING.md).
