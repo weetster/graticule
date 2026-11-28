@@ -1,0 +1,101 @@
+[build-system]
+requires = ["hatchling>=1.27", "hatch-vcs>=0.4"]
+build-backend = "hatchling.build"
+
+[project]
+name = "graticule"
+dynamic = ["version"]
+description = "Configuration resolved by coordinates."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Michael Austin", email = "weetster.sec@gmail.com" }]
+keywords = ["configuration", "config", "settings", "rules", "specificity"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+# The core is dependency-free by design (DESIGN.md §2).
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6.0"]
+
+[project.urls]
+Homepage = "https://github.com/weetster/graticule"
+Source = "https://github.com/weetster/graticule"
+Issues = "https://github.com/weetster/graticule/issues"
+
+[dependency-groups]
+test = ["pytest>=8.3"]
+lint = ["ruff>=0.8"]
+type = ["mypy>=1.13", { include-group = "test" }]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "type" },
+    "tox>=4.22",
+    "tox-uv>=1.16",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+
+# Version comes from the latest git tag (e.g. v0.1.0); untagged commits get a dev version.
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["*.md"]  # keep hand-aligned code samples in docs untouched
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+
+[tool.tox]
+requires = ["tox>=4.22", "tox-uv>=1.16"]
+env_list = ["3.11", "3.12", "3.13", "3.14", "3.15", "lint", "type"]
+skip_missing_interpreters = true
+
+[tool.tox.env_run_base]
+description = "Run tests on {env_name}"
+dependency_groups = ["test"]
+commands = [["pytest", { replace = "posargs", extend = true }]]
+
+[tool.tox.env.lint]
+description = "Check formatting and lint rules"
+skip_install = true
+dependency_groups = ["lint"]
+commands = [
+    ["ruff", "format", "--check", "."],
+    ["ruff", "check", "."],
+]
+
+[tool.tox.env.type]
+description = "Type-check with mypy"
+dependency_groups = ["type"]
+commands = [["mypy"]]
