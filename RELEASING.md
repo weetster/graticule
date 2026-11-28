@@ -4,44 +4,6 @@ Releases are fully automated by [`.github/workflows/release.yml`](.github/workfl
 No PyPI API tokens exist anywhere: PyPI trusts the workflow itself (Trusted Publishing), and every
 uploaded file gets a signed PEP 740 attestation tying it to the commit and workflow run that built it.
 
-## One-time setup
-
-Do these once, before the first release.
-
-### GitHub
-
-1. **Make the repository public** (Settings → General → Danger Zone). Attestations are recorded in
-   Sigstore's public transparency log, which names the repository.
-2. **Create environments** (Settings → Environments):
-   - `pypi`: add yourself as a **required reviewer**, and under *Deployment branches and tags*
-     choose *Selected branches and tags* and add the tag rule `v*`.
-   - `testpypi`: no reviewers needed.
-3. **Protect `main`** (Settings → Rules → Rulesets → New branch ruleset, target the default branch):
-   require a pull request, require the status checks **CI passed** and **DCO**, block force pushes.
-4. **Protect release tags** with a tag ruleset targeting `v*`: restrict creation, updates, and
-   deletion to yourself (repository admins), so nobody else can trigger a release.
-5. **Install the [DCO app](https://github.com/apps/dco)** on the repository.
-6. **Turn on private vulnerability reporting** (Settings → Security → Advisories) and Dependabot
-   alerts and security updates (Settings → Security → Code security).
-
-### PyPI and TestPyPI
-
-Create accounts on [pypi.org](https://pypi.org) and [test.pypi.org](https://test.pypi.org) (they
-are separate) and enable two-factor authentication on both.
-
-On each site, go to *Your account → Publishing → Add a new pending publisher* and enter:
-
-| Field | PyPI | TestPyPI |
-|---|---|---|
-| PyPI project name | `graticule` | `graticule` |
-| Owner | `weetster` | `weetster` |
-| Repository name | `graticule` | `graticule` |
-| Workflow name | `release.yml` | `release.yml` |
-| Environment name | `pypi` | `testpypi` |
-
-A pending publisher reserves nothing by itself: the project is created by the first successful
-upload.
-
 ## Dry run on TestPyPI
 
 Actions → Release → *Run workflow* (on `main`). This runs CI, builds a dev version such as
