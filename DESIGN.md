@@ -2,7 +2,7 @@
 
 > Configuration resolved by coordinates.
 
-Status: draft · Last updated: 2026-11-30
+Status: draft · Last updated: 2026-12-01
 
 ## 1. Problem
 
@@ -204,11 +204,16 @@ g.resolve("db.host", component="worker", connection="pooler")
 
 Rules:
 
-- Construction fails if any ambient dimension is missing or extra.
+- Construction fails if any ambient dimension is missing (`IncompleteQueryError`) or extra, or a
+  value is not in its dimension's set (`UnknownDimensionError`). Naming a declared dimension in
+  `ambient` counts as extra. An empty mapping is not the same as `None`: it fails if the schema has
+  any ambient dimensions.
 - A lookup fails if it omits a declared dimension (`IncompleteQueryError`) — there is no silent default
   for a coordinate.
-- A lookup fails if it tries to set an ambient dimension (`AmbientOverrideError`). A staging process
-  cannot accidentally ask for production values.
+- A lookup fails if it tries to set an ambient dimension (`AmbientOverrideError`), even to the value
+  it already has. A staging process cannot accidentally ask for production values.
+- A lookup fails if it names an unknown dimension or a value outside a dimension's set
+  (`UnknownDimensionError`).
 - For tests and tooling, `Graticule.load(..., ambient=None)` produces an **unbound** engine where every
   dimension is declared. `check()` and `explain()` work on either.
 
@@ -228,7 +233,14 @@ worker = g.bind(component="worker")
 worker.resolve("db.user", connection="direct")   # -> "app_ro"
 ```
 
-A bound view cannot rebind a dimension it already fixed.
+A bound view cannot rebind a dimension it already fixed, in either `bind()` or `resolve()`, even to
+the same value. That raises `RebindError`; trying to bind an ambient dimension raises
+`AmbientOverrideError`. On an unbound engine any dimension can be bound, ambient ones included. A view
+shares its parent's rules and leaves the parent unchanged, and its `fixed` property shows every fixed
+coordinate (ambient values first, in schema order).
+
+`RebindError` is separate from `AmbientOverrideError` because the cause differs: one is the process's
+own identity, the other a choice made earlier by the same code.
 
 ## 7. Static checking
 
@@ -357,8 +369,8 @@ class Graticule:
     @classmethod
     def from_dict(cls, data, *, ambient=None, resolvers=(), discover_resolvers=False) -> "Graticule": ...
 
-    def resolve(self, key: str, **declared) -> Any: ...
-    def bind(self, **declared) -> "Graticule": ...
+    def resolve(self, key: str, /, **declared) -> Any: ...
+    def bind(self, /, **declared) -> "Graticule": ...
     def explain(self, key: str, **declared) -> Explanation: ...
     def check(self, **slice) -> CheckReport: ...
 
@@ -366,21 +378,27 @@ class Graticule:
     def dimensions(self) -> Mapping[str, Dimension]: ...
     @property
     def keys(self) -> Sequence[str]: ...
+    @property
+    def fixed(self) -> Mapping[str, str]: ...   # ambient and bound coordinates
 ```
+
+`key` is positional-only so that a dimension may be named `key` (or `self`).
 
 Errors all derive from `GraticuleError`:
 
 - `SchemaError` (load-time validation; holds a list of problems)
 - `RefError` (a malformed reference; also a `ValueError`. Inside a document it is reported as a
   `SchemaError` problem)
-- `UndefinedError`, `AmbiguityError` (resolution)
-- `IncompleteQueryError`, `UnknownDimensionError`, `AmbientOverrideError` (bad queries)
+- `UndefinedError`, `AmbiguityError` (resolution; both carry `key` and the full `cell`, and
+  `AmbiguityError` carries the competing `rules` and suggests the `when` that would decide them)
+- `IncompleteQueryError`, `UnknownDimensionError`, `AmbientOverrideError`, `RebindError` (bad queries,
+  bindings, or ambient values)
 - `UnknownKeyError`
 - `ResolverError`, `UnknownSchemeError` (dereferencing)
 
 Engines are immutable after load and safe to share across threads. Values are held as written,
-so `resolve()` returns a deep copy of any mutable value (§4) rather than the engine's own object. Resolver thread safety is the
-resolver's responsibility.
+so `resolve()` returns a deep copy of any mutable value (§4) rather than the engine's own object.
+Resolver thread safety is the resolver's responsibility.
 
 ## 11. Future extensions
 

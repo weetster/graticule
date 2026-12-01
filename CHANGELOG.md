@@ -20,3 +20,10 @@ All notable changes to this project are documented here. The format is based on
 - The error hierarchy: `GraticuleError` and its subclasses from DESIGN.md §10, including
   `RefError` for malformed references.
 - `Rule` and `Schema` support pickling and `copy.deepcopy`.
+- `Graticule`, the resolution engine: `Graticule.from_dict(data, ambient=...)` (or
+  `Graticule(schema, ambient=...)`), `resolve(key, **declared)` selecting the most specific rule,
+  `bind(**declared)` views, and the `dimensions`, `keys` and `fixed` properties. `ambient=None`
+  gives an unbound engine. `resolve()` returns a deep copy of list and mapping values.
+- `RebindError`, raised when a bound view is asked to set a dimension it already fixed.
+- `UndefinedError` and `AmbiguityError` carry the `key` and `cell`; `AmbiguityError` also carries
+  the competing `rules` and its message suggests the `when` of a rule that would decide them.

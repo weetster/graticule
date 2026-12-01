@@ -1,0 +1,244 @@
+"""The resolution engine: selecting one value for a key at a cell (DESIGN.md §5, §6)."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, NoReturn
+
+from graticule.errors import (
+    AmbientOverrideError,
+    AmbiguityError,
+    IncompleteQueryError,
+    RebindError,
+    UndefinedError,
+    UnknownDimensionError,
+    UnknownKeyError,
+    format_assignment,
+)
+from graticule.model import Dimension, Ref, Rule, Schema
+from graticule.schema import parse_schema
+
+__all__ = ["Graticule"]
+
+# Values returned without copying: immutable scalars and references.
+_IMMUTABLE = (str, int, float, bool, type(None), bytes, Ref)
+
+
+class Graticule:
+    """An immutable engine that selects one value per key from a validated schema.
+
+    Construct one with :meth:`from_dict`, or from an already validated :class:`Schema`.
+    With ``ambient`` given, every ambient dimension is fixed to the given value and lookups
+    supply only the declared dimensions. With ``ambient=None`` the engine is *unbound*: every
+    dimension, ambient or not, is supplied per lookup.
+
+    Engines are immutable and safe to share across threads. :meth:`bind` returns a new view.
+    """
+
+    __slots__ = ("_ambient", "_bound", "_fixed", "_rules", "_schema")
+
+    _schema: Schema
+    # Ambient dimension names that lookups may not set (empty for an unbound engine).
+    _ambient: frozenset[str]
+    # Dimensions fixed by bind(), and every fixed coordinate (ambient and bound), in schema order.
+    _bound: Mapping[str, str]
+    _fixed: Mapping[str, str]
+    # Each key's rules with their `when` as a set of pairs, for the domination check.
+    _rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]]
+
+    def __init__(self, schema: Schema, *, ambient: Mapping[str, str] | None = None) -> None:
+        ambient_names = frozenset(n for n, d in schema.dimensions.items() if d.ambient)
+        if ambient is None:
+            fixed: dict[str, str] = {}
+            ambient_names = frozenset()
+        else:
+            _check_ambient(schema.dimensions, ambient_names, ambient)
+            fixed = {n: ambient[n] for n in schema.dimensions if n in ambient}
+        rules = MappingProxyType(
+            {
+                key: tuple((rule, frozenset(rule.when.items())) for rule in key_rules)
+                for key, key_rules in schema.keys.items()
+            }
+        )
+        self._init(schema, ambient_names, MappingProxyType({}), MappingProxyType(fixed), rules)
+
+    def _init(
+        self,
+        schema: Schema,
+        ambient: frozenset[str],
+        bound: Mapping[str, str],
+        fixed: Mapping[str, str],
+        rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]],
+    ) -> None:
+        object.__setattr__(self, "_schema", schema)
+        object.__setattr__(self, "_ambient", ambient)
+        object.__setattr__(self, "_bound", bound)
+        object.__setattr__(self, "_fixed", fixed)
+        object.__setattr__(self, "_rules", rules)
+
+    @classmethod
+    def from_dict(cls, data: object, *, ambient: Mapping[str, str] | None = None) -> Graticule:
+        """Validate a configuration document (plain Python data) and build an engine from it.
+
+        Raise :class:`SchemaError` listing every problem if the document is invalid.
+        """
+        return cls(parse_schema(data), ambient=ambient)
+
+    # -- inspection ----------------------------------------------------------------------------
+
+    @property
+    def dimensions(self) -> Mapping[str, Dimension]:
+        """Every dimension in the schema, in declaration order, ambient ones included."""
+        return self._schema.dimensions
+
+    @property
+    def keys(self) -> Sequence[str]:
+        """Every key in the schema, in document order."""
+        return tuple(self._schema.keys)
+
+    @property
+    def fixed(self) -> Mapping[str, str]:
+        """The coordinates this engine fixes: the ambient values, then any bound with bind()."""
+        return self._fixed
+
+    def __repr__(self) -> str:
+        return f"<Graticule {len(self._schema.keys)} keys, fixed {format_assignment(self._fixed)}>"
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    # -- lookups -------------------------------------------------------------------------------
+
+    def resolve(self, key: str, /, **declared: str) -> Any:
+        """Select the value of ``key`` at the cell given by the fixed and ``declared`` coordinates.
+
+        A list or mapping value is returned as a deep copy, so changing it affects nothing else.
+        A :class:`Ref` is returned as-is; it is not dereferenced.
+        """
+        cell = self._cell(key, declared)
+        value = self._select(key, cell).value
+        return value if isinstance(value, _IMMUTABLE) else copy.deepcopy(value)
+
+    def bind(self, /, **declared: str) -> Graticule:
+        """Return a view of this engine with the given dimensions fixed as well.
+
+        A view cannot set a dimension that is already fixed: an ambient one raises
+        :class:`AmbientOverrideError` and a bound one raises :class:`RebindError`.
+        """
+        self._check_coordinates(None, declared)
+        bound = {**self._bound, **declared}
+        fixed = {**self._fixed, **declared}
+        order = list(self._schema.dimensions)
+        view = object.__new__(Graticule)
+        view._init(
+            self._schema,
+            self._ambient,
+            MappingProxyType({n: bound[n] for n in order if n in bound}),
+            MappingProxyType({n: fixed[n] for n in order if n in fixed}),
+            self._rules,
+        )
+        return view
+
+    # -- internals -----------------------------------------------------------------------------
+
+    def _cell(self, key: str, declared: Mapping[str, str]) -> dict[str, str]:
+        """Validate a lookup and return its full cell, in schema dimension order."""
+        if key not in self._rules:
+            raise UnknownKeyError(f"unknown key {key!r}")
+        self._check_coordinates(key, declared)
+        given = {**self._fixed, **declared}
+        missing = [name for name in self._schema.dimensions if name not in given]
+        if missing:
+            known = {n: given[n] for n in self._schema.dimensions if n in given}
+            raise IncompleteQueryError(
+                f"{key} @ {format_assignment(known)}: "
+                f"missing {_plural('dimension', missing)} {_names(missing)}"
+            )
+        return {name: given[name] for name in self._schema.dimensions}
+
+    def _check_coordinates(self, key: str | None, declared: Mapping[str, str]) -> None:
+        """Check names and values passed to resolve() or bind(), worst problem first."""
+        prefix = f"{key}: " if key is not None else "bind: "
+        dimensions = self._schema.dimensions
+
+        unknown = [n for n in declared if n not in dimensions]
+        if unknown:
+            raise UnknownDimensionError(
+                f"{prefix}unknown {_plural('dimension', unknown)} {_names(unknown)} "
+                f"(expected one of: {', '.join(dimensions)})"
+            )
+        ambient = [n for n in declared if n in self._ambient]
+        if ambient:
+            raise AmbientOverrideError(
+                f"{prefix}cannot set ambient {_plural('dimension', ambient)} {_names(ambient)}; "
+                f"this engine fixes {format_assignment({n: self._fixed[n] for n in ambient})}"
+            )
+        rebound = [n for n in declared if n in self._bound]
+        if rebound:
+            raise RebindError(
+                f"{prefix}cannot set {_plural('dimension', rebound)} {_names(rebound)}; "
+                f"this view is bound to {format_assignment({n: self._bound[n] for n in rebound})}"
+            )
+        for name, value in declared.items():
+            _check_value(prefix, dimensions[name], value)
+
+    def _select(self, key: str, cell: Mapping[str, str]) -> Rule:
+        """Return the single maximal matching rule (DESIGN.md §5 steps 1-3)."""
+        matching = [
+            (rule, pairs)
+            for rule, pairs in self._rules[key]
+            if all(cell[name] == value for name, value in rule.when.items())
+        ]
+        maximal = [
+            rule for rule, pairs in matching if not any(pairs < other for _, other in matching)
+        ]
+        if not maximal:
+            raise UndefinedError(key, cell)
+        if len(maximal) > 1:
+            raise AmbiguityError(key, cell, maximal)
+        return maximal[0]
+
+
+def _check_ambient(
+    dimensions: Mapping[str, Dimension], ambient_names: frozenset[str], ambient: Mapping[str, str]
+) -> None:
+    unknown = [n for n in ambient if n not in dimensions]
+    if unknown:
+        raise UnknownDimensionError(
+            f"ambient: unknown {_plural('dimension', unknown)} {_names(unknown)}"
+        )
+    declared = [n for n in ambient if n not in ambient_names]
+    if declared:
+        verb = "is not an ambient dimension" if len(declared) == 1 else "are not ambient dimensions"
+        expected = ", ".join(n for n in dimensions if n in ambient_names) or "none"
+        raise UnknownDimensionError(
+            f"ambient: {_names(declared)} {verb} (ambient dimensions: {expected})"
+        )
+    for name, value in ambient.items():
+        _check_value("ambient: ", dimensions[name], value)
+    missing = [n for n in dimensions if n in ambient_names and n not in ambient]
+    if missing:
+        raise IncompleteQueryError(
+            f"ambient: missing ambient {_plural('dimension', missing)} {_names(missing)}"
+        )
+
+
+def _check_value(prefix: str, dimension: Dimension, value: object) -> None:
+    if value not in dimension.values:
+        raise UnknownDimensionError(
+            f"{prefix}{value!r} is not a value of dimension {dimension.name!r} "
+            f"(expected one of: {', '.join(dimension.values)})"
+        )
+
+
+def _names(names: Sequence[str]) -> str:
+    return ", ".join(repr(n) for n in names)
+
+
+def _plural(word: str, items: Sequence[object]) -> str:
+    return word if len(items) == 1 else word + "s"
