@@ -17,4 +17,6 @@ All notable changes to this project are documented here. The format is based on
   `SchemaError`, each with its location (e.g. `keys.db.user[2].when.env`).
 - `{ ref: "scheme:path" }` values become `Ref` objects; `{ literal: ... }` wraps a value that
   would otherwise be read as a reference.
-- The error hierarchy: `GraticuleError` and its subclasses from DESIGN.md §10.
+- The error hierarchy: `GraticuleError` and its subclasses from DESIGN.md §10, including
+  `RefError` for malformed references.
+- `Rule` and `Schema` support pickling and `copy.deepcopy`.

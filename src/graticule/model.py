@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from graticule.errors import RefError
+
 __all__ = ["Dimension", "Ref", "Rule", "Schema", "SourceLocation"]
 
 # RFC 3986 scheme syntax: a letter, then letters, digits, "+", "-" or ".".
@@ -27,18 +29,18 @@ class Ref:
 
     def __post_init__(self) -> None:
         if not _SCHEME.fullmatch(self.scheme):
-            raise ValueError(f"invalid ref scheme {self.scheme!r}")
+            raise RefError(f"invalid ref scheme {self.scheme!r}")
         if not self.path:
-            raise ValueError("ref path must not be empty")
+            raise RefError("ref path must not be empty")
 
     @classmethod
     def parse(cls, text: str) -> Ref:
-        """Parse ``"scheme:path"``. Raise :class:`ValueError` if the text is not of that form."""
+        """Parse ``"scheme:path"``. Raise :class:`RefError` if the text is not of that form."""
         scheme, sep, path = text.partition(":")
         if not sep or not _SCHEME.fullmatch(scheme):
-            raise ValueError(f"ref {text!r} has no 'scheme:' prefix")
+            raise RefError(f"ref {text!r} has no 'scheme:' prefix")
         if not path:
-            raise ValueError(f"ref {text!r} has an empty path")
+            raise RefError(f"ref {text!r} has an empty path")
         return cls(scheme, path)
 
     def __str__(self) -> str:
@@ -64,6 +66,11 @@ class Dimension:
     values: tuple[str, ...]
     ambient: bool = False
 
+    def __post_init__(self) -> None:
+        if isinstance(self.values, str):
+            raise TypeError("Dimension values must be a sequence of strings, not a string")
+        object.__setattr__(self, "values", tuple(self.values))
+
 
 @dataclass(frozen=True, slots=True)
 class Rule:
@@ -71,8 +78,8 @@ class Rule:
 
     ``when`` is a read-only mapping of dimension name to value, in the order the author wrote it.
     ``value`` is the selected value as written, except that a ``ref`` mapping has become a
-    :class:`Ref` and a ``literal`` wrapper has been removed. The value itself is returned as-is
-    and is not deep-copied or frozen.
+    :class:`Ref` and a ``literal`` wrapper has been removed. The value is held as written, not
+    frozen, so code that hands it out to callers must copy mutable values (DESIGN.md §4).
     """
 
     key: str
@@ -82,6 +89,11 @@ class Rule:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "when", MappingProxyType(dict(self.when)))
+
+    # MappingProxyType cannot be pickled, so rebuild from a plain dict. This also makes
+    # copy.copy and copy.deepcopy work.
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Rule, (self.key, dict(self.when), self.value, self.source))
 
     # ``when`` is a mapping and ``value`` may be a list or dict, so rules are not hashable.
     __hash__ = None  # type: ignore[assignment]
@@ -99,5 +111,8 @@ class Schema:
         object.__setattr__(
             self, "keys", MappingProxyType({k: tuple(v) for k, v in self.keys.items()})
         )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Schema, (dict(self.dimensions), dict(self.keys)))
 
     __hash__ = None  # type: ignore[assignment]

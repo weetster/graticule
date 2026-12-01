@@ -117,6 +117,8 @@ Loading fails (with all problems reported at once, not just the first) if:
 
 - A `when` names an unknown dimension or a value outside that dimension's set.
 - Two rules for the same key have identical `when` clauses.
+- A key has no rules. (A key that is undefined everywhere is almost always a mistake. Saying so
+  deliberately belongs to the intentional-gaps question, §12.2.)
 - A value is malformed (e.g. a `ref` mapping with extra keys).
 - The document is structurally invalid: `dimensions` or `keys` missing or not a mapping, an unknown
   field (at the top level, in a dimension, or in a rule), a dimension with an empty or duplicated
@@ -127,16 +129,25 @@ Further details:
 - Every rule must state both `when` and `value`. A default rule says `when: {}` explicitly.
 - Dimension values are non-empty strings (see §12.3).
 - Each problem carries a readable location into the document, such as `keys.db.user[2].when.env`.
+  A name that is empty, not a string, or contains characters other than letters, digits, `_`, `-`,
+  and `.` is written in brackets so it cannot be confused with another, as in `keys['a b'][0]` or
+  `dimensions[1]`.
 - A problem is reported once. A `when` that mentions a dimension whose declaration is itself invalid
   is not reported again.
 
 Values are opaque: strings, numbers, booleans, null, lists, and mappings are returned as written. A
 mapping whose only key is `ref` is a reference. Its value must be a string of the form `scheme:path`,
 where the scheme follows URI scheme syntax (a letter, then letters, digits, `+`, `-`, or `.`) and the
-path is non-empty. A mapping that has a `ref` key alongside others is an error. To express a literal
-mapping that happens to have a single `ref` key, wrap it: `{ literal: { ref: ... } }`. A mapping whose
-only key is `literal` is unwrapped, and its contents are returned untouched. `ref` and `literal` are
-recognized only at the top level of a value, never inside lists or nested mappings.
+path is non-empty. A mapping that has a `ref` key alongside others is an error. A malformed
+reference raises `RefError` (which is also a `ValueError`) when built directly through `Ref`. To
+express a literal mapping that happens to have a single `ref` key, wrap it:
+`{ literal: { ref: ... } }`. A mapping whose only key is `literal` is unwrapped, and its contents are
+returned untouched. `ref` and `literal` are recognized only at the top level of a value, never inside
+lists or nested mappings.
+
+Values keep the types they were written with; they are not frozen at load. Instead the engine never
+hands out its own value objects: `resolve()` returns a deep copy of a list or mapping value, so a
+caller that modifies its result cannot affect other lookups or other threads (§10).
 
 ## 5. Resolution
 
@@ -360,12 +371,15 @@ class Graticule:
 Errors all derive from `GraticuleError`:
 
 - `SchemaError` (load-time validation; holds a list of problems)
+- `RefError` (a malformed reference; also a `ValueError`. Inside a document it is reported as a
+  `SchemaError` problem)
 - `UndefinedError`, `AmbiguityError` (resolution)
 - `IncompleteQueryError`, `UnknownDimensionError`, `AmbientOverrideError` (bad queries)
 - `UnknownKeyError`
 - `ResolverError`, `UnknownSchemeError` (dereferencing)
 
-Engines are immutable after load and safe to share across threads. Resolver thread safety is the
+Engines are immutable after load and safe to share across threads. Values are held as written,
+so `resolve()` returns a deep copy of any mutable value (§4) rather than the engine's own object. Resolver thread safety is the
 resolver's responsibility.
 
 ## 11. Future extensions

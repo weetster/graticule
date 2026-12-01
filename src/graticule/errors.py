@@ -13,6 +13,7 @@ __all__ = [
     "AmbiguityError",
     "GraticuleError",
     "IncompleteQueryError",
+    "RefError",
     "ResolverError",
     "SchemaError",
     "SchemaProblem",
@@ -56,6 +57,13 @@ class SchemaError(GraticuleError):
         count = len(self.problems)
         header = f"invalid configuration ({count} problem{'' if count == 1 else 's'})"
         super().__init__("\n  ".join([header + ":", *map(str, self.problems)]))
+
+
+class RefError(GraticuleError, ValueError):
+    """A reference is malformed, e.g. ``{ref: ...}`` with extra keys or no ``scheme:`` prefix.
+
+    Also a :class:`ValueError`, since it is raised for a bad argument to :class:`Ref`.
+    """
 
 
 class UndefinedError(GraticuleError):

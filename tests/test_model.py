@@ -1,4 +1,6 @@
+import copy
 import dataclasses
+import pickle
 from types import MappingProxyType
 
 import pytest
@@ -26,10 +28,15 @@ class TestRef:
             Ref.parse("vault:")
 
     def test_constructor_validates(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(graticule.RefError):
             Ref("", "x")
-        with pytest.raises(ValueError):
+        with pytest.raises(graticule.RefError):
             Ref("vault", "")
+
+    def test_ref_error_is_a_value_error_and_a_graticule_error(self) -> None:
+        with pytest.raises(ValueError):
+            Ref.parse("nope")
+        assert issubclass(graticule.RefError, graticule.GraticuleError)
 
     def test_is_frozen_and_hashable(self) -> None:
         ref = Ref("vault", "x")
@@ -41,6 +48,15 @@ class TestRef:
 class TestDimension:
     def test_defaults_to_declared(self) -> None:
         assert Dimension("env", ("staging", "production")).ambient is False
+
+    def test_values_are_converted_to_a_tuple(self) -> None:
+        dim = Dimension("env", ["a", "b"])  # type: ignore[arg-type]
+        assert dim.values == ("a", "b")
+        assert hash(dim) == hash(Dimension("env", ("a", "b")))
+
+    def test_values_must_not_be_a_string(self) -> None:
+        with pytest.raises(TypeError):
+            Dimension("env", "ab")  # type: ignore[arg-type]
 
     def test_is_frozen(self) -> None:
         dim = Dimension("env", ("a",))
@@ -76,6 +92,14 @@ class TestRule:
         with pytest.raises(TypeError):
             hash(Rule("k", {}, 1))
 
+    def test_pickle_and_deepcopy_round_trip(self) -> None:
+        rule = Rule("k", {"env": "a"}, {"x": [1]}, SourceLocation("f.yaml", 2))
+        for copied in (pickle.loads(pickle.dumps(rule)), copy.deepcopy(rule)):
+            assert copied == rule
+            assert copied.source == rule.source
+            assert isinstance(copied.when, MappingProxyType)
+        assert copy.deepcopy(rule).value is not rule.value
+
     def test_source_location_str(self) -> None:
         assert str(SourceLocation("graticule.yaml", 24)) == "graticule.yaml:24"
 
@@ -88,6 +112,17 @@ class TestSchema:
         assert schema.keys["k"] == (Rule("k", {}, 1),)
         with pytest.raises(TypeError):
             schema.keys["j"] = ()  # type: ignore[index]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            schema.keys = {}  # type: ignore[misc]
+
+    def test_pickle_and_deepcopy_round_trip(self) -> None:
+        schema = Schema(
+            {"env": Dimension("env", ("a",), True)}, {"k": (Rule("k", {"env": "a"}, 1),)}
+        )
+        for copied in (pickle.loads(pickle.dumps(schema)), copy.deepcopy(schema)):
+            assert copied == schema
+            assert isinstance(copied.dimensions, MappingProxyType)
+            assert isinstance(copied.keys, MappingProxyType)
 
 
 class TestErrors:
@@ -103,6 +138,7 @@ class TestErrors:
             graticule.UnknownKeyError,
             graticule.ResolverError,
             graticule.UnknownSchemeError,
+            graticule.RefError,
         ],
     )
     def test_every_error_derives_from_graticule_error(self, error: type[Exception]) -> None:

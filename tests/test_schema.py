@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from graticule import Dimension, Ref, Rule, SchemaError, parse_schema
+from graticule import Dimension, Ref, RefError, Rule, SchemaError, parse_schema
 from graticule.schema import parse_value
 
 DIMENSIONS: dict[str, Any] = {
@@ -114,7 +114,7 @@ def test_parse_value_ref() -> None:
     ],
 )
 def test_parse_value_rejects_malformed_refs(raw: object, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(RefError, match=message):
         parse_value(raw)
 
 
@@ -166,14 +166,14 @@ def test_duplicate_dimension_value_message() -> None:
 
 
 def test_dimension_name_must_be_a_string() -> None:
-    assert locations(doc({}, {1: {"values": ["a"]}})) == ["dimensions.1"]
+    assert locations(doc({}, {1: {"values": ["a"]}})) == ["dimensions[1]"]
 
 
 def test_keys_must_map_names_to_rule_lists() -> None:
     assert locations(doc({"a": {"when": {}, "value": 1}, "": [], 2: []})) == [
         "keys.a",
-        "keys.",
-        "keys.2",
+        "keys['']",
+        "keys[2]",
     ]
 
 
@@ -298,3 +298,97 @@ def test_schema_error_message_lists_locations() -> None:
     assert message.startswith("invalid configuration (2 problems):")
     assert "keys.db.user[0].when.env: 'prod' is not a value" in message
     assert "keys.db.user[1].when: required field is missing" in message
+
+
+# -- review follow-ups -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["", 1])
+def test_invalid_dimension_name_is_reported_once(name: object) -> None:
+    data = doc({"k": [{"when": {name: "a"}, "value": 1}]}, {name: {"values": ["a"]}})
+    assert len(problems(data)) == 1
+
+
+def test_dimension_broken_only_by_ambient_suppresses_its_when_errors() -> None:
+    # The `when` typo is hidden until the dimension itself is fixed: one root problem, one report.
+    data = doc(
+        {"k": [{"when": {"env": "typo"}, "value": 1}]},
+        {"env": {"values": ["a"], "ambient": "yes"}},
+    )
+    assert locations(data) == ["dimensions.env.ambient"]
+
+
+@pytest.mark.parametrize("ambient", [1, 0, "true", None])
+def test_ambient_must_be_a_real_boolean(ambient: object) -> None:
+    assert locations(doc({}, {"d": {"values": ["a"], "ambient": ambient}})) == [
+        "dimensions.d.ambient"
+    ]
+
+
+def test_non_list_sequences_are_accepted() -> None:
+    schema = parse_schema(
+        {"dimensions": {"d": {"values": ("a", "b")}}, "keys": {"k": ({"when": {}, "value": 1},)}}
+    )
+    assert schema.dimensions["d"].values == ("a", "b")
+    assert len(schema.keys["k"]) == 1
+
+
+@pytest.mark.parametrize("values", [{"a", "b"}, {"a": 1}])
+def test_unordered_or_mapping_values_are_rejected(values: object) -> None:
+    assert locations(doc({}, {"d": {"values": values}})) == ["dimensions.d.values"]
+
+
+def test_non_string_dimension_in_when() -> None:
+    assert problems(doc({"k": [{"when": {1: "a"}, "value": 1}]})) == [
+        ("keys.k[0].when[1]", "unknown dimension 1"),
+    ]
+
+
+@pytest.mark.parametrize(("value", "type_name"), [(True, "bool"), (1, "int"), (None, "null")])
+def test_non_string_when_value_says_to_quote_it(value: object, type_name: str) -> None:
+    [(location, message)] = problems(doc({"k": [{"when": {"env": value}, "value": 1}]}))
+    assert location == "keys.k[0].when.env"
+    assert message.startswith(f"must be a string, not {type_name} (in YAML, quote")
+
+
+def test_ref_with_punctuated_scheme() -> None:
+    schema = parse_schema(doc({"k": [{"when": {}, "value": {"ref": "git+ssh.v-2:repo#x"}}]}))
+    assert schema.keys["k"][0].value == Ref("git+ssh.v-2", "repo#x")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"ref": 5}],
+        {"outer": {"ref": "vault:x", "extra": 1}},
+        {"outer": {"literal": 1}},
+        [{"literal": {"ref": "x"}}],
+    ],
+)
+def test_ref_and_literal_are_only_special_at_the_top_level(value: object) -> None:
+    schema = parse_schema(doc({"k": [{"when": {}, "value": value}]}))
+    assert schema.keys["k"][0].value is value
+
+
+@pytest.mark.parametrize(
+    ("key", "location"),
+    [
+        ("db.user", "keys.db.user[0].when.x"),
+        ("my-key_2", "keys.my-key_2[0].when.x"),
+        ("a.b[0]", "keys['a.b[0]'][0].when.x"),
+        ("has space", "keys['has space'][0].when.x"),
+    ],
+)
+def test_locations_quote_names_that_would_be_ambiguous(key: str, location: str) -> None:
+    assert locations(doc({key: [{"when": {"x": "a"}, "value": 1}]})) == [location]
+
+
+def test_unusual_top_level_field_is_bracketed() -> None:
+    data: dict[Any, Any] = {**doc({}), None: 1}
+    assert locations(data) == ["[None]"]
+
+
+def test_key_with_no_rules() -> None:
+    assert problems(doc({"db.port": [], "db.host": [{"when": {}, "value": "h"}]})) == [
+        ("keys.db.port", "a key must have at least one rule"),
+    ]

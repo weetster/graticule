@@ -6,10 +6,11 @@ single :class:`SchemaError` listing them all.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from graticule.errors import SchemaError, SchemaProblem
+from graticule.errors import RefError, SchemaError, SchemaProblem
 from graticule.model import Dimension, Ref, Rule, Schema
 
 __all__ = ["parse_schema", "parse_value"]
@@ -33,16 +34,16 @@ def parse_value(raw: object) -> Any:
 
     A mapping whose only key is ``ref`` becomes a :class:`Ref`. A mapping whose only key is
     ``literal`` is unwrapped to its contents, untouched. Anything else is returned as-is.
-    Raise :class:`ValueError` if a ``ref`` mapping is malformed.
+    Raise :class:`RefError` (a :class:`ValueError`) if a ``ref`` mapping is malformed.
     """
     if isinstance(raw, Mapping):
         if "ref" in raw:
             if len(raw) != 1:
                 extra = ", ".join(sorted(repr(k) for k in raw if k != "ref"))
-                raise ValueError(f"a ref mapping must have no other keys (found {extra})")
+                raise RefError(f"a ref mapping must have no other keys (found {extra})")
             text = raw["ref"]
             if not isinstance(text, str):
-                raise ValueError(f"ref must be a string, not {_type_name(text)}")
+                raise RefError(f"ref must be a string, not {_type_name(text)}")
             return Ref.parse(text)
         if len(raw) == 1 and "literal" in raw:
             return raw["literal"]
@@ -55,7 +56,7 @@ class _Validator:
         # Dimension names that were declared but are invalid, and whether the `dimensions`
         # section could be read at all. Used so that one bad declaration is reported once,
         # not again by every `when` that mentions it.
-        self.broken_dimensions: set[str] = set()
+        self.broken_dimensions: set[object] = set()
         self.dimensions_readable = True
 
     def problem(self, location: str, message: str) -> None:
@@ -101,6 +102,7 @@ class _Validator:
             location = _join("dimensions", name)
             if not isinstance(name, str) or not name:
                 self.problem(location, "dimension name must be a non-empty string")
+                self.broken_dimensions.add(name)
                 continue
             dimension = self.dimension(location, name, spec)
             if dimension is None:
@@ -161,6 +163,9 @@ class _Validator:
             if not _is_list(rules):
                 self.problem(location, f"must be a list of rules, not {_type_name(rules)}")
                 continue
+            if not rules:
+                self.problem(location, "a key must have at least one rule")
+                continue
             result[key] = self.rules(location, key, rules, dimensions)
         return result
 
@@ -218,7 +223,14 @@ class _Validator:
             elif not isinstance(name, str) or name not in dimensions:
                 self.problem(condition_location, f"unknown dimension {name!r}")
                 ok = False
-            elif not isinstance(value, str) or value not in dimensions[name].values:
+            elif not isinstance(value, str):
+                self.problem(
+                    condition_location,
+                    f"must be a string, not {_type_name(value)} "
+                    "(in YAML, quote values such as yes, no, true, on, or numbers)",
+                )
+                ok = False
+            elif value not in dimensions[name].values:
                 allowed = ", ".join(dimensions[name].values)
                 self.problem(
                     condition_location,
@@ -235,7 +247,7 @@ class _Validator:
             return _INVALID
         try:
             return parse_value(rule["value"])
-        except ValueError as exc:
+        except RefError as exc:
             self.problem(location, str(exc))
             return _INVALID
 
@@ -248,9 +260,16 @@ def _is_list(value: object) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
 
 
+# Names written bare in a location. Anything else (empty, non-string, or containing spaces,
+# brackets or quotes) is written in brackets as a Python literal, so "keys.db.user[2]" stays
+# readable while "keys['']" and "keys[1]" cannot be confused with other names.
+_BARE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
+
+
 def _join(location: str, name: object) -> str:
-    part = name if isinstance(name, str) else repr(name)
-    return f"{location}.{part}" if location else part
+    if isinstance(name, str) and _BARE_NAME.fullmatch(name):
+        return f"{location}.{name}" if location else name
+    return f"{location}[{name!r}]"
 
 
 def _type_name(value: object) -> str:
