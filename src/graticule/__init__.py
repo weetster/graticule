@@ -2,9 +2,44 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from graticule.errors import (
+    AmbientOverrideError,
+    AmbiguityError,
+    GraticuleError,
+    IncompleteQueryError,
+    ResolverError,
+    SchemaError,
+    SchemaProblem,
+    UndefinedError,
+    UnknownDimensionError,
+    UnknownKeyError,
+    UnknownSchemeError,
+)
+from graticule.model import Dimension, Ref, Rule, Schema, SourceLocation
+from graticule.schema import parse_schema
+
 try:
     __version__ = version("graticule")
 except PackageNotFoundError:  # pragma: no cover - only when running from an uninstalled tree
     __version__ = "0.0.0"
 
-__all__ = ["__version__"]
+__all__ = [
+    "AmbientOverrideError",
+    "AmbiguityError",
+    "Dimension",
+    "GraticuleError",
+    "IncompleteQueryError",
+    "Ref",
+    "ResolverError",
+    "Rule",
+    "Schema",
+    "SchemaError",
+    "SchemaProblem",
+    "SourceLocation",
+    "UndefinedError",
+    "UnknownDimensionError",
+    "UnknownKeyError",
+    "UnknownSchemeError",
+    "__version__",
+    "parse_schema",
+]

@@ -1,0 +1,257 @@
+"""Load-time validation: plain Python data to an immutable :class:`Schema` (DESIGN.md §4).
+
+Validation never stops at the first problem. It collects every problem it can find and raises a
+single :class:`SchemaError` listing them all.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from graticule.errors import SchemaError, SchemaProblem
+from graticule.model import Dimension, Ref, Rule, Schema
+
+__all__ = ["parse_schema", "parse_value"]
+
+_TOP_LEVEL_FIELDS = frozenset({"dimensions", "keys"})
+_DIMENSION_FIELDS = frozenset({"values", "ambient"})
+_RULE_FIELDS = frozenset({"when", "value"})
+
+
+def parse_schema(data: object) -> Schema:
+    """Validate a configuration document and return the immutable model.
+
+    ``data`` is plain Python data of the form ``{"dimensions": ..., "keys": ...}``, as produced by
+    a YAML or JSON parser. Raise :class:`SchemaError` listing every problem if it is invalid.
+    """
+    return _Validator().run(data)
+
+
+def parse_value(raw: object) -> Any:
+    """Interpret a rule's value.
+
+    A mapping whose only key is ``ref`` becomes a :class:`Ref`. A mapping whose only key is
+    ``literal`` is unwrapped to its contents, untouched. Anything else is returned as-is.
+    Raise :class:`ValueError` if a ``ref`` mapping is malformed.
+    """
+    if isinstance(raw, Mapping):
+        if "ref" in raw:
+            if len(raw) != 1:
+                extra = ", ".join(sorted(repr(k) for k in raw if k != "ref"))
+                raise ValueError(f"a ref mapping must have no other keys (found {extra})")
+            text = raw["ref"]
+            if not isinstance(text, str):
+                raise ValueError(f"ref must be a string, not {_type_name(text)}")
+            return Ref.parse(text)
+        if len(raw) == 1 and "literal" in raw:
+            return raw["literal"]
+    return raw
+
+
+class _Validator:
+    def __init__(self) -> None:
+        self.problems: list[SchemaProblem] = []
+        # Dimension names that were declared but are invalid, and whether the `dimensions`
+        # section could be read at all. Used so that one bad declaration is reported once,
+        # not again by every `when` that mentions it.
+        self.broken_dimensions: set[str] = set()
+        self.dimensions_readable = True
+
+    def problem(self, location: str, message: str) -> None:
+        self.problems.append(SchemaProblem(location, message))
+
+    def run(self, data: object) -> Schema:
+        dimensions: dict[str, Dimension] = {}
+        keys: dict[str, tuple[Rule, ...]] = {}
+
+        if not isinstance(data, Mapping):
+            self.problem("", f"the document must be a mapping, not {_type_name(data)}")
+        else:
+            self.check_fields("", data, _TOP_LEVEL_FIELDS)
+            if "dimensions" in data:
+                dimensions = self.dimensions(data["dimensions"])
+            else:
+                self.problem("dimensions", "required field is missing")
+                self.dimensions_readable = False
+            if "keys" in data:
+                keys = self.keys(data["keys"], dimensions)
+            else:
+                self.problem("keys", "required field is missing")
+
+        if self.problems:
+            raise SchemaError(self.problems)
+        return Schema(dimensions=dimensions, keys=keys)
+
+    def check_fields(self, location: str, data: Mapping[Any, Any], allowed: frozenset[str]) -> None:
+        for name in data:
+            if name not in allowed:
+                expected = ", ".join(sorted(allowed))
+                self.problem(_join(location, name), f"unknown field (expected one of: {expected})")
+
+    # -- dimensions --------------------------------------------------------------------------
+
+    def dimensions(self, raw: object) -> dict[str, Dimension]:
+        result: dict[str, Dimension] = {}
+        if not isinstance(raw, Mapping):
+            self.problem("dimensions", f"must be a mapping, not {_type_name(raw)}")
+            self.dimensions_readable = False
+            return result
+        for name, spec in raw.items():
+            location = _join("dimensions", name)
+            if not isinstance(name, str) or not name:
+                self.problem(location, "dimension name must be a non-empty string")
+                continue
+            dimension = self.dimension(location, name, spec)
+            if dimension is None:
+                self.broken_dimensions.add(name)
+            else:
+                result[name] = dimension
+        return result
+
+    def dimension(self, location: str, name: str, spec: object) -> Dimension | None:
+        if not isinstance(spec, Mapping):
+            self.problem(location, f"must be a mapping, not {_type_name(spec)}")
+            return None
+        self.check_fields(location, spec, _DIMENSION_FIELDS)
+
+        ok = True
+        ambient = spec.get("ambient", False)
+        if not isinstance(ambient, bool):
+            self.problem(f"{location}.ambient", f"must be true or false, not {_type_name(ambient)}")
+            ok = False
+
+        values: list[str] = []
+        values_location = f"{location}.values"
+        raw_values = spec.get("values")
+        if "values" not in spec:
+            self.problem(values_location, "required field is missing")
+            ok = False
+        elif not _is_list(raw_values):
+            self.problem(values_location, f"must be a list, not {_type_name(raw_values)}")
+            ok = False
+        elif not raw_values:
+            self.problem(values_location, "must not be empty")
+            ok = False
+        else:
+            for i, value in enumerate(raw_values):
+                if not isinstance(value, str) or not value:
+                    self.problem(f"{values_location}[{i}]", "must be a non-empty string")
+                    ok = False
+                elif value in values:
+                    self.problem(f"{values_location}[{i}]", f"duplicate value {value!r}")
+                    ok = False
+                else:
+                    values.append(value)
+
+        return Dimension(name, tuple(values), ambient) if ok else None
+
+    # -- keys and rules ----------------------------------------------------------------------
+
+    def keys(self, raw: object, dimensions: Mapping[str, Dimension]) -> dict[str, tuple[Rule, ...]]:
+        result: dict[str, tuple[Rule, ...]] = {}
+        if not isinstance(raw, Mapping):
+            self.problem("keys", f"must be a mapping, not {_type_name(raw)}")
+            return result
+        for key, rules in raw.items():
+            location = _join("keys", key)
+            if not isinstance(key, str) or not key:
+                self.problem(location, "key name must be a non-empty string")
+                continue
+            if not _is_list(rules):
+                self.problem(location, f"must be a list of rules, not {_type_name(rules)}")
+                continue
+            result[key] = self.rules(location, key, rules, dimensions)
+        return result
+
+    def rules(
+        self,
+        location: str,
+        key: str,
+        raw_rules: Sequence[object],
+        dimensions: Mapping[str, Dimension],
+    ) -> tuple[Rule, ...]:
+        rules: list[Rule] = []
+        # Where each distinct `when` was first seen, to report duplicates.
+        seen: dict[frozenset[tuple[str, str]], str] = {}
+        for i, raw in enumerate(raw_rules):
+            rule_location = f"{location}[{i}]"
+            if not isinstance(raw, Mapping):
+                self.problem(rule_location, f"rule must be a mapping, not {_type_name(raw)}")
+                continue
+            self.check_fields(rule_location, raw, _RULE_FIELDS)
+
+            when = self.when(f"{rule_location}.when", raw, dimensions)
+            value = self.value(f"{rule_location}.value", raw)
+
+            if when is not None:
+                identity = frozenset(when.items())
+                if identity in seen:
+                    self.problem(
+                        f"{rule_location}.when",
+                        f"duplicates the when of {seen[identity]}",
+                    )
+                    when = None
+                else:
+                    seen[identity] = rule_location
+            if when is not None and value is not _INVALID:
+                rules.append(Rule(key=key, when=when, value=value))
+        return tuple(rules)
+
+    def when(
+        self, location: str, rule: Mapping[Any, Any], dimensions: Mapping[str, Dimension]
+    ) -> dict[str, str] | None:
+        if "when" not in rule:
+            self.problem(location, "required field is missing (use {} for a default rule)")
+            return None
+        raw = rule["when"]
+        if not isinstance(raw, Mapping):
+            self.problem(location, f"must be a mapping, not {_type_name(raw)}")
+            return None
+
+        result: dict[str, str] = {}
+        ok = True
+        for name, value in raw.items():
+            condition_location = _join(location, name)
+            if not self.dimensions_readable or name in self.broken_dimensions:
+                ok = False  # already reported where the dimension is declared
+            elif not isinstance(name, str) or name not in dimensions:
+                self.problem(condition_location, f"unknown dimension {name!r}")
+                ok = False
+            elif not isinstance(value, str) or value not in dimensions[name].values:
+                allowed = ", ".join(dimensions[name].values)
+                self.problem(
+                    condition_location,
+                    f"{value!r} is not a value of dimension {name!r} (expected one of: {allowed})",
+                )
+                ok = False
+            else:
+                result[name] = value
+        return result if ok else None
+
+    def value(self, location: str, rule: Mapping[Any, Any]) -> object:
+        if "value" not in rule:
+            self.problem(location, "required field is missing")
+            return _INVALID
+        try:
+            return parse_value(rule["value"])
+        except ValueError as exc:
+            self.problem(location, str(exc))
+            return _INVALID
+
+
+# Sentinel for a value that failed validation. Distinct from None, which is a valid value.
+_INVALID = object()
+
+
+def _is_list(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
+
+
+def _join(location: str, name: object) -> str:
+    part = name if isinstance(name, str) else repr(name)
+    return f"{location}.{part}" if location else part
+
+
+def _type_name(value: object) -> str:
+    return "null" if value is None else type(value).__name__

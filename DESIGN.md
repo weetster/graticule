@@ -2,7 +2,7 @@
 
 > Configuration resolved by coordinates.
 
-Status: draft · Last updated: 2026-11-25
+Status: draft · Last updated: 2026-11-30
 
 ## 1. Problem
 
@@ -118,10 +118,25 @@ Loading fails (with all problems reported at once, not just the first) if:
 - A `when` names an unknown dimension or a value outside that dimension's set.
 - Two rules for the same key have identical `when` clauses.
 - A value is malformed (e.g. a `ref` mapping with extra keys).
+- The document is structurally invalid: `dimensions` or `keys` missing or not a mapping, an unknown
+  field (at the top level, in a dimension, or in a rule), a dimension with an empty or duplicated
+  value list, a non-boolean `ambient`, a rule that is not a mapping, or a `when` that is not a mapping.
 
-Values are opaque: strings, numbers, booleans, lists, and mappings are returned as written. A mapping
-whose only key is `ref` is a reference. To express a literal mapping that happens to have a single
-`ref` key, wrap it: `{ literal: { ref: ... } }`.
+Further details:
+
+- Every rule must state both `when` and `value`. A default rule says `when: {}` explicitly.
+- Dimension values are non-empty strings (see §12.3).
+- Each problem carries a readable location into the document, such as `keys.db.user[2].when.env`.
+- A problem is reported once. A `when` that mentions a dimension whose declaration is itself invalid
+  is not reported again.
+
+Values are opaque: strings, numbers, booleans, null, lists, and mappings are returned as written. A
+mapping whose only key is `ref` is a reference. Its value must be a string of the form `scheme:path`,
+where the scheme follows URI scheme syntax (a letter, then letters, digits, `+`, `-`, or `.`) and the
+path is non-empty. A mapping that has a `ref` key alongside others is an error. To express a literal
+mapping that happens to have a single `ref` key, wrap it: `{ literal: { ref: ... } }`. A mapping whose
+only key is `literal` is unwrapped, and its contents are returned untouched. `ref` and `literal` are
+recognized only at the top level of a value, never inside lists or nested mappings.
 
 ## 5. Resolution
 
