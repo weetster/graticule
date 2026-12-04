@@ -6,6 +6,9 @@ scaffolding, and **[DESIGN.md](DESIGN.md) is the spec**. Read the relevant secti
 implement anything, and keep the code and DESIGN.md in agreement. If an implementation needs to differ
 from the design, update DESIGN.md in the same change and say why.
 
+[DECISIONS.md](DECISIONS.md) records why things are the way they are. Check it before reversing a
+choice, and add an entry (never rewrite an old one) when a change settles something the spec left open.
+
 ## Commands
 
 The project uses uv for environments and tox for the version matrix. Run everything through `uv run`.

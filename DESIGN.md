@@ -2,7 +2,7 @@
 
 > Configuration resolved by coordinates.
 
-Status: draft · Last updated: 2026-12-01
+Status: draft · Last updated: 2026-12-03
 
 ## 1. Problem
 
@@ -145,9 +145,13 @@ express a literal mapping that happens to have a single `ref` key, wrap it:
 returned untouched. `ref` and `literal` are recognized only at the top level of a value, never inside
 lists or nested mappings.
 
-Values keep the types they were written with; they are not frozen at load. Instead the engine never
-hands out its own value objects: `resolve()` returns a deep copy of a list or mapping value, so a
-caller that modifies its result cannot affect other lookups or other threads (§10).
+Values keep the types they were written with; they are not frozen at load. Instead the engine owns
+its values and never hands them out. It deep-copies every value when it is built, so later changes to
+the caller's document cannot reach it, and `resolve()` returns a deep copy of a list or mapping value,
+so a caller that modifies its result cannot affect other lookups or other threads (§10). A value that
+`copy.deepcopy` cannot handle, such as a read-only `MappingProxyType`, is copied structurally: dicts,
+lists, tuples and read-only mappings are rebuilt around copies of their contents, and any other
+uncopyable object is shared as-is. See DECISIONS.md (D1, D2).
 
 ## 5. Resolution
 
@@ -232,6 +236,11 @@ fixed:
 worker = g.bind(component="worker")
 worker.resolve("db.user", connection="direct")   # -> "app_ro"
 ```
+
+An engine can also be built from an already validated `Schema` with `Graticule(schema, ambient=...)`.
+A hand-built schema is checked for the consistency that `from_dict` guarantees: every `when` names
+known dimensions and values, no key repeats a `when` or has no rules, and every rule and dimension
+sits under its own name. Problems are reported together in one `SchemaError`.
 
 A bound view cannot rebind a dimension it already fixed, in either `bind()` or `resolve()`, even to
 the same value. That raises `RebindError`; trying to bind an ambient dimension raises
@@ -397,8 +406,10 @@ Errors all derive from `GraticuleError`:
 - `ResolverError`, `UnknownSchemeError` (dereferencing)
 
 Engines are immutable after load and safe to share across threads. Values are held as written,
-so `resolve()` returns a deep copy of any mutable value (§4) rather than the engine's own object.
-Resolver thread safety is the resolver's responsibility.
+so the engine copies them at load and `resolve()` returns a deep copy of any mutable value (§4)
+rather than the engine's own object; the rules an `AmbiguityError` carries are copies too.
+`copy.copy()` and `copy.deepcopy()` of an engine or view return it unchanged, and pickling rebuilds
+it (which needs its values to be picklable). Resolver thread safety is the resolver's responsibility.
 
 ## 11. Future extensions
 

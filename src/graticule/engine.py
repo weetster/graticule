@@ -18,7 +18,7 @@ from graticule.errors import (
     format_assignment,
 )
 from graticule.model import Dimension, Ref, Rule, Schema
-from graticule.schema import parse_schema
+from graticule.schema import check_schema, parse_schema
 
 __all__ = ["Graticule"]
 
@@ -35,6 +35,9 @@ class Graticule:
     dimension, ambient or not, is supplied per lookup.
 
     Engines are immutable and safe to share across threads. :meth:`bind` returns a new view.
+    The engine deep-copies every list and mapping value when it is built, so later changes to
+    the caller's document do not reach it. Copying or deep-copying an engine returns the engine
+    itself; pickling rebuilds it.
     """
 
     __slots__ = ("_ambient", "_bound", "_fixed", "_rules", "_schema")
@@ -49,6 +52,16 @@ class Graticule:
     _rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]]
 
     def __init__(self, schema: Schema, *, ambient: Mapping[str, str] | None = None) -> None:
+        """Build an engine from a schema. Raise :class:`SchemaError` if it is inconsistent."""
+        check_schema(schema)
+        # Own the values: deep-copy them so the caller's objects can't change the engine.
+        schema = Schema(
+            schema.dimensions,
+            {
+                key: tuple(_copy_rule(rule) for rule in key_rules)
+                for key, key_rules in schema.keys.items()
+            },
+        )
         ambient_names = frozenset(n for n, d in schema.dimensions.items() if d.ambient)
         if ambient is None:
             fixed: dict[str, str] = {}
@@ -72,6 +85,9 @@ class Graticule:
         fixed: Mapping[str, str],
         rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]],
     ) -> None:
+        if hasattr(self, "_schema"):
+            # __init__ called again on a built engine: refuse rather than change it in place.
+            raise AttributeError(f"{type(self).__name__} is immutable")
         object.__setattr__(self, "_schema", schema)
         object.__setattr__(self, "_ambient", ambient)
         object.__setattr__(self, "_bound", bound)
@@ -112,6 +128,19 @@ class Graticule:
     def __delattr__(self, name: str) -> NoReturn:
         raise AttributeError(f"{type(self).__name__} is immutable")
 
+    # An immutable engine is its own copy. Pickling rebuilds it from the schema, the ambient
+    # values and the bound dimensions, which needs every value to be picklable.
+    def __copy__(self) -> Graticule:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Graticule:
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # An unbound engine has no ambient names; with no ambient dimensions, None and {} agree.
+        ambient = {n: self._fixed[n] for n in self._ambient} if self._ambient else None
+        return (_rebuild, (type(self), self._schema, ambient, dict(self._bound)))
+
     # -- lookups -------------------------------------------------------------------------------
 
     def resolve(self, key: str, /, **declared: str) -> Any:
@@ -121,8 +150,7 @@ class Graticule:
         A :class:`Ref` is returned as-is; it is not dereferenced.
         """
         cell = self._cell(key, declared)
-        value = self._select(key, cell).value
-        return value if isinstance(value, _IMMUTABLE) else copy.deepcopy(value)
+        return _copy_value(self._select(key, cell).value)
 
     def bind(self, /, **declared: str) -> Graticule:
         """Return a view of this engine with the given dimensions fixed as well.
@@ -134,7 +162,7 @@ class Graticule:
         bound = {**self._bound, **declared}
         fixed = {**self._fixed, **declared}
         order = list(self._schema.dimensions)
-        view = object.__new__(Graticule)
+        view = object.__new__(type(self))
         view._init(
             self._schema,
             self._ambient,
@@ -200,8 +228,49 @@ class Graticule:
         if not maximal:
             raise UndefinedError(key, cell)
         if len(maximal) > 1:
-            raise AmbiguityError(key, cell, maximal)
+            # Copies, so the error does not hand out the engine's own value objects.
+            raise AmbiguityError(key, cell, [_copy_rule(rule) for rule in maximal])
         return maximal[0]
+
+
+def _rebuild(
+    cls: type[Graticule],
+    schema: Schema,
+    ambient: Mapping[str, str] | None,
+    bound: Mapping[str, str],
+) -> Graticule:
+    """Unpickle an engine or view (see Graticule.__reduce__)."""
+    engine = cls(schema, ambient=ambient)
+    return engine.bind(**bound) if bound else engine
+
+
+def _copy_value(value: Any) -> Any:
+    """Deep-copy a value so the copy shares no mutable object with the original (DESIGN.md §4).
+
+    Immutable scalars and references are returned as-is. A value that :func:`copy.deepcopy`
+    cannot handle, such as a read-only ``MappingProxyType``, is copied structurally: dicts, lists,
+    tuples and read-only mappings are rebuilt around copies of their contents, and anything else
+    that can't be copied is shared as-is.
+    """
+    if isinstance(value, _IMMUTABLE):
+        return value
+    try:
+        return copy.deepcopy(value)
+    except (TypeError, copy.Error):
+        pass
+    if isinstance(value, MappingProxyType):
+        return MappingProxyType({k: _copy_value(v) for k, v in value.items()})
+    if type(value) is dict:
+        return {k: _copy_value(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_copy_value(v) for v in value]
+    if type(value) is tuple:
+        return tuple(_copy_value(v) for v in value)
+    return value
+
+
+def _copy_rule(rule: Rule) -> Rule:
+    return Rule(rule.key, rule.when, _copy_value(rule.value), rule.source)
 
 
 def _check_ambient(

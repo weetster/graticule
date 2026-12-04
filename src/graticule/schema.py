@@ -13,7 +13,7 @@ from typing import Any
 from graticule.errors import RefError, SchemaError, SchemaProblem
 from graticule.model import Dimension, Ref, Rule, Schema
 
-__all__ = ["parse_schema", "parse_value"]
+__all__ = ["check_schema", "parse_schema", "parse_value"]
 
 _TOP_LEVEL_FIELDS = frozenset({"dimensions", "keys"})
 _DIMENSION_FIELDS = frozenset({"values", "ambient"})
@@ -27,6 +27,59 @@ def parse_schema(data: object) -> Schema:
     a YAML or JSON parser. Raise :class:`SchemaError` listing every problem if it is invalid.
     """
     return _Validator().run(data)
+
+
+def check_schema(schema: Schema) -> None:
+    """Check a :class:`Schema` built directly, rather than by :func:`parse_schema`.
+
+    The model types check their own fields but not how they fit together, so a hand-built schema
+    can name an unknown dimension or value in a ``when``, or repeat a ``when``. Raise
+    :class:`SchemaError` listing every such problem. A schema from :func:`parse_schema` always
+    passes.
+    """
+    problems: list[SchemaProblem] = []
+    dimensions = schema.dimensions
+    for name, dimension in dimensions.items():
+        location = _join("dimensions", name)
+        if dimension.name != name:
+            problems.append(SchemaProblem(location, f"is declared with name {dimension.name!r}"))
+        if not dimension.values:
+            problems.append(SchemaProblem(f"{location}.values", "must not be empty"))
+    for key, rules in schema.keys.items():
+        location = _join("keys", key)
+        if not rules:
+            problems.append(SchemaProblem(location, "a key must have at least one rule"))
+        seen: dict[frozenset[tuple[str, str]], str] = {}
+        for i, rule in enumerate(rules):
+            rule_location = f"{location}[{i}]"
+            if rule.key != key:
+                problems.append(SchemaProblem(rule_location, f"rule is for key {rule.key!r}"))
+            for name, value in rule.when.items():
+                condition_location = _join(f"{rule_location}.when", name)
+                if name not in dimensions:
+                    problems.append(
+                        SchemaProblem(condition_location, f"unknown dimension {name!r}")
+                    )
+                elif value not in dimensions[name].values:
+                    allowed = ", ".join(dimensions[name].values)
+                    problems.append(
+                        SchemaProblem(
+                            condition_location,
+                            f"{value!r} is not a value of dimension {name!r} "
+                            f"(expected one of: {allowed})",
+                        )
+                    )
+            identity = frozenset(rule.when.items())
+            if identity in seen:
+                problems.append(
+                    SchemaProblem(
+                        f"{rule_location}.when", f"duplicates the when of {seen[identity]}"
+                    )
+                )
+            else:
+                seen[identity] = rule_location
+    if problems:
+        raise SchemaError(problems)
 
 
 def parse_value(raw: object) -> Any:

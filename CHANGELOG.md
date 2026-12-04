@@ -27,3 +27,9 @@ All notable changes to this project are documented here. The format is based on
 - `RebindError`, raised when a bound view is asked to set a dimension it already fixed.
 - `UndefinedError` and `AmbiguityError` carry the `key` and `cell`; `AmbiguityError` also carries
   the competing `rules` and its message suggests the `when` of a rule that would decide them.
+- The engine deep-copies values when it is built, so changing the document passed to
+  `from_dict` (or the values in a hand-built `Schema`) no longer changes the engine. Values that
+  `copy.deepcopy` cannot handle, such as `MappingProxyType`, are copied structurally.
+- `Graticule(schema)` checks a hand-built `Schema` and raises `SchemaError` listing every problem.
+- Engines and bound views support `copy`, `copy.deepcopy` (both return the engine) and pickling.
+- `DECISIONS.md`, a log of design decisions and the reasons for them.

@@ -1,6 +1,7 @@
 import copy
 import pickle
 import threading
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from graticule import (
     UnknownKeyError,
     parse_schema,
 )
+from graticule.schema import check_schema
 
 # The example document from DESIGN.md §4.
 DESIGN_DOC: dict[str, Any] = {
@@ -305,6 +307,46 @@ class TestValueCopying:
         g.bind(a="a1").resolve("k", b="b1", c="c1").append(2)
         assert g.resolve("k", a="a1", b="b1", c="c1") == [1]
 
+    def test_mutating_the_input_document_does_not_leak(self) -> None:
+        doc: dict[str, Any] = {"dimensions": {}, "keys": {"k": [{"when": {}, "value": ["a"]}]}}
+        g = Graticule.from_dict(doc)
+        doc["keys"]["k"][0]["value"].append("b")
+        assert g.resolve("k") == ["a"]
+
+    def test_mutating_a_hand_built_rule_value_does_not_leak(self) -> None:
+        value = {"x": [1]}
+        g = Graticule(Schema({}, {"k": (Rule("k", {}, value),)}))
+        value["x"].append(2)
+        assert g.resolve("k") == {"x": [1]}
+
+    def test_read_only_mapping_value(self) -> None:
+        inner = [1]
+        g = engine({"k": [{"when": {}, "value": MappingProxyType({"x": inner})}]}, {})
+        inner.append(2)
+        first = g.resolve("k")
+        assert isinstance(first, MappingProxyType)
+        assert first == {"x": [1]}
+        first["x"].append(3)
+        assert g.resolve("k") == {"x": [1]}
+
+    def test_read_only_mapping_nested_in_a_list(self) -> None:
+        g = engine({"k": [{"when": {}, "value": [MappingProxyType({"x": [1]}), [2]]}]}, {})
+        first = g.resolve("k")
+        first.append(3)
+        first[0]["x"].append(4)
+        first[1].append(5)
+        assert g.resolve("k") == [{"x": [1]}, [2]]
+
+    def test_ambiguity_error_rules_are_copies(self) -> None:
+        g = engine(
+            {"k": [{"when": {"a": "a1"}, "value": [1]}, {"when": {"b": "b1"}, "value": [2]}]},
+            DIMS,
+        )
+        with pytest.raises(AmbiguityError) as excinfo:
+            g.resolve("k", a="a1", b="b1", c="c1")
+        excinfo.value.rules[0].value.append("x")
+        assert g.resolve("k", a="a1", b="b2", c="c1") == [1]
+
     @pytest.mark.parametrize("value", ["s", 1, 1.5, True, None])
     def test_scalars_are_returned_as_is(self, value: object) -> None:
         g = engine({"k": [{"when": {}, "value": value}]}, DIMS)
@@ -421,6 +463,37 @@ class TestConstruction:
         g = Graticule(parse_schema(DESIGN_DOC), ambient=PROD_CLOUD)
         assert g.resolve("db.user", component="manager", connection="direct") == "app_rw"
 
+    def test_hand_built_schema_is_checked(self) -> None:
+        dimensions = {
+            "a": Dimension("a", ("a1", "a2")),
+            "b": Dimension("x", ("b1",)),
+            "c": Dimension("c", ()),
+        }
+        keys = {
+            "k": (
+                Rule("k", {"a": "a1"}, 1),
+                Rule("k", {"typo": "a1"}, 2),
+                Rule("k", {"a": "a3"}, 3),
+                Rule("k", {"a": "a1"}, 4),
+                Rule("other", {}, 5),
+            ),
+            "empty": (),
+        }
+        with pytest.raises(SchemaError) as excinfo:
+            Graticule(Schema(dimensions, keys))
+        assert [str(p) for p in excinfo.value.problems] == [
+            "dimensions.b: is declared with name 'x'",
+            "dimensions.c.values: must not be empty",
+            "keys.k[1].when.typo: unknown dimension 'typo'",
+            "keys.k[2].when.a: 'a3' is not a value of dimension 'a' (expected one of: a1, a2)",
+            "keys.k[3].when: duplicates the when of keys.k[0]",
+            "keys.k[4]: rule is for key 'other'",
+            "keys.empty: a key must have at least one rule",
+        ]
+
+    def test_parsed_schema_passes_the_check(self) -> None:
+        check_schema(parse_schema(DESIGN_DOC))
+
     def test_properties(self, prod_cloud: Graticule) -> None:
         assert list(prod_cloud.dimensions) == ["env", "site", "connection", "component"]
         assert prod_cloud.dimensions["env"] == Dimension("env", ("staging", "production"), True)
@@ -532,6 +605,44 @@ class TestImmutability:
             prod_cloud.extra = 1
         with pytest.raises(AttributeError):
             del prod_cloud._schema
+
+    def test_init_cannot_be_called_again(self, prod_cloud: Graticule) -> None:
+        with pytest.raises(AttributeError, match="immutable"):
+            prod_cloud.__init__(parse_schema(DESIGN_DOC))  # type: ignore[misc]
+        assert dict(prod_cloud.fixed) == PROD_CLOUD
+
+    def test_copy_returns_the_engine(self, prod_cloud: Graticule) -> None:
+        view = prod_cloud.bind(component="worker")
+        for g in (prod_cloud, view):
+            assert copy.copy(g) is g
+            assert copy.deepcopy(g) is g
+        holder = {"config": prod_cloud}
+        assert copy.deepcopy(holder)["config"] is prod_cloud
+
+    def test_pickle_round_trip(self, prod_cloud: Graticule) -> None:
+        unbound = Graticule.from_dict(DESIGN_DOC)
+        for g in (
+            prod_cloud,
+            prod_cloud.bind(component="worker"),
+            unbound,
+            unbound.bind(env="staging", component="manager"),
+        ):
+            copied = pickle.loads(pickle.dumps(g))
+            assert type(copied) is Graticule
+            assert dict(copied.fixed) == dict(g.fixed)
+            assert copied._ambient == g._ambient
+            assert copied._bound == g._bound
+        worker = pickle.loads(pickle.dumps(prod_cloud.bind(component="worker")))
+        assert worker.resolve("db.host", connection="pooler") == "pgbouncer.cloud.internal"
+        with pytest.raises(RebindError):
+            worker.bind(component="manager")
+
+    def test_bind_keeps_the_subclass(self) -> None:
+        class Custom(Graticule):
+            __slots__ = ()
+
+        g = Custom.from_dict(DESIGN_DOC, ambient=PROD_CLOUD)
+        assert type(g.bind(component="worker")) is Custom
 
     def test_fixed_is_read_only(self, prod_cloud: Graticule) -> None:
         with pytest.raises(TypeError):
