@@ -1,0 +1,206 @@
+# Design decisions
+
+A log of decisions made while building Graticule, with the reasons for them and the options that
+were turned down. [DESIGN.md](DESIGN.md) is the spec and says *what* the library does; this file
+records *why*, so a later change can tell a deliberate choice from an accident.
+
+Add an entry when a change settles something the spec left open or goes against an obvious
+alternative. Don't rewrite an old entry when a decision changes: add a new one that supersedes it,
+and mark the old one "Superseded by Dn". Each entry names the issue or PR where it was made.
+
+The core invariants (specificity is the only precedence, ambiguity is an error, no silent defaults,
+selection rather than composition) are argued in DESIGN.md §2 and §5 and aren't repeated here.
+
+## Values
+
+### D1. Values are stored as written, not frozen; callers get copies
+
+*Decided in #3 (PR #12). Extended by D2.*
+
+Rule values keep the types the author wrote: a mapping stays a `dict` and a list stays a `list`.
+The engine never hands out its own value objects: `resolve()` returns a deep copy of any list or
+mapping value. Scalars and `Ref`s are immutable and are returned as-is.
+
+Options considered:
+
+- **A. Return the stored object.** No copying, and types are kept. But a caller that changes its
+  result (`cfg["pool_size"] += 1`) changes it for every later lookup and every other thread. That is
+  a hard bug to trace, and it breaks the promise that engines are immutable and safe to share.
+- **B. Deep-copy and freeze at load** (lists become tuples, dicts become read-only mappings). True
+  immutability with no copying at lookup. But callers get different types from what they wrote,
+  which breaks `isinstance(v, dict)`, `json.dumps`, pydantic validation and code that expects a
+  list. It also brings back pickling trouble, and freezing has to handle every type a YAML parser
+  can produce (dates, custom tags).
+- **C. Store as written and copy on the way out.** *Chosen.* Callers get the types they wrote and
+  nothing they do can change the engine. Each lookup of a list or mapping value pays for a copy,
+  which is small for configuration-sized values.
+
+### D2. The engine also copies values when it is built
+
+*Decided in the review of #4 (PR #13).*
+
+D1 only covered what callers do with results. The review found that an engine still shared the
+value objects in the document passed to `from_dict` (or in a hand-built `Schema`), so a caller
+that kept and later edited that document changed the engine. The engine now deep-copies every value
+once when it is built. This is a plain copy, not a freeze, so D1's reasons for rejecting option B
+still hold and types are unchanged.
+
+Some values can't be deep-copied: `copy.deepcopy` raises `TypeError` on a `MappingProxyType`, for
+instance. Rather than fail, or convert such values to plain dicts (which would change their type,
+against D1), the engine copies them structurally: dicts, lists, tuples and read-only mappings are
+rebuilt around copies of their contents, and any other uncopyable object is shared as-is. The
+rules attached to an `AmbiguityError` are copies too, so an error can't leak the engine's values.
+
+### D3. `ref` and `literal` are recognized only at the top level of a value
+
+*Decided in #3 (PR #12).*
+
+A value is a reference only if the whole value is a mapping whose single key is `ref`. Nested
+mappings are plain data, so an arbitrary data structure never needs escaping below the top level.
+A `ref` mapping with other keys is an error, because it is almost certainly a mistake. A
+`{literal: ..., other: ...}` mapping is passed through as data, because only a mapping whose single
+key is `literal` is a wrapper.
+
+### D4. Reference syntax and `RefError`
+
+*Decided in #3 (PR #12).*
+
+A reference scheme follows URI scheme syntax (a letter, then letters, digits, `+`, `-` or `.`), and
+the path must not be empty. The path is opaque and belongs to the resolver. A malformed reference
+raises `RefError`, which is both a `GraticuleError` and a `ValueError`, because building a `Ref`
+directly with a bad argument is an ordinary value error. Inside a document it is reported as one
+problem in the `SchemaError`.
+
+## Schema and validation
+
+### D5. Every rule states `when`; a default rule says `when: {}`
+
+*Decided in #3 (PR #12).*
+
+Leaving `when` out could mean "always" or could be a typo, and the design allows no silent defaults.
+Writing `when: {}` makes a default rule visible.
+
+### D6. Unknown fields are errors
+
+*Decided in #3 (PR #12).*
+
+An unknown field at the top level, in a dimension or in a rule is reported rather than ignored. A
+stray `weight:` or `priority:` on a rule would otherwise look like it does something. This leaves
+room for the `set:` grouping syntax (DESIGN.md §11), which would be added as a known field.
+
+### D7. Dimension values are non-empty strings
+
+*Decided in #3 (PR #12), pending DESIGN.md §12.3.*
+
+Until the open question on non-string values is settled, values must be strings. A YAML `yes`,
+`true` or number in a `when` gets an error that suggests quoting it, rather than "True is not a
+value of dimension ...". Loosening this later breaks nobody; tightening it would.
+
+### D8. A key with no rules is a load error
+
+*Decided in #3 (PR #12).*
+
+`keys: {db.port: []}` is almost always a half-finished edit or a merge that lost the rules. As an
+error it is caught at load with an exact location, instead of surfacing later as a gap across the
+whole space, and at runtime as `UndefinedError` where a missing key would give `UnknownKeyError`.
+Saying "undefined here" on purpose belongs to the intentional-gaps question (DESIGN.md §12.2), and
+an empty list is not how to say it. As with D7, an error can be relaxed later without breaking
+anyone.
+
+### D9. Each problem is reported once, at a location that can be read only one way
+
+*Decided in #3 (PR #12).*
+
+A `when` that names a dimension whose own declaration is broken doesn't add a second "unknown
+dimension" problem. Locations such as `keys.db.user[2].when.env` write unusual names in brackets as
+Python literals (`keys['']`, `keys['a.b[0]']`, `dimensions[1]`), so an empty name, the integer `1`
+and the string `"1"`, or a name containing dots can't be confused with each other.
+
+### D10. `Graticule(schema)` checks a hand-built schema
+
+*Decided in the review of #4 (PR #13).*
+
+`Graticule` can be built from a `Schema` directly, skipping `parse_schema`. The model types check
+their own fields but not how they fit together, so a hand-built schema could name an unknown
+dimension in a `when`, which crashed `resolve()` with a bare `KeyError` and broke the rule that
+every error derives from `GraticuleError`. The constructor now runs `check_schema()`, which reports
+unknown dimensions and values, duplicate `when`s, keys with no rules, and rules or dimensions filed
+under the wrong name, all in one `SchemaError`. The check is cheap, so it also runs on schemas from
+`parse_schema`, which always pass.
+
+## Resolution and the engine
+
+### D11. Equal values still count as ambiguous
+
+*From DESIGN.md §5; still open as §12.1.*
+
+Two maximal rules with the same value raise `AmbiguityError`. The values may diverge later, and
+`explain()` couldn't name a single winner. Strict is simpler to explain and can be relaxed later
+if it proves too noisy.
+
+### D12. Rebinding a fixed dimension raises a new `RebindError`
+
+*Decided in #4 (PR #13).*
+
+The design said a bound view can't rebind a dimension but named no error. `RebindError` is raised
+in both `bind()` and `resolve()`, even for the same value. It is separate from
+`AmbientOverrideError` because the cause differs: an ambient value is the process's identity, while
+a bound value is a choice the same code made earlier.
+
+### D13. Errors for bad ambient values reuse existing errors
+
+*Decided in #4 (PR #13).*
+
+A missing ambient dimension raises `IncompleteQueryError`. An unknown dimension, a declared
+dimension passed as ambient, or a value outside a dimension's set raises `UnknownDimensionError`.
+`ambient={}` is not the same as `ambient=None`: it fails if the schema has ambient dimensions, so an
+engine can't become unbound by accident.
+
+### D14. Resolution errors carry structured details
+
+*Decided in #4 (PR #13).*
+
+`UndefinedError` and `AmbiguityError` carry `key` and the full `cell`, and `AmbiguityError` carries
+the competing `rules`. Its message suggests the `when` of a rule that would decide them. Tools such
+as `check()` and `explain()` can use the details without parsing messages.
+
+### D15. Small API choices
+
+*Decided in #4 (PR #13).*
+
+- `resolve(key, /, **declared)` and `bind(/, **declared)` take their non-dimension arguments by
+  position only, so a dimension may be named `key` or `self`.
+- A `fixed` property shows a view's ambient and bound coordinates.
+- `Graticule(schema, ambient=...)` is a public constructor alongside `from_dict` (see D10).
+
+### D16. Engines copy as themselves and pickle by rebuilding
+
+*Decided in #3 (PR #12) for `Rule` and `Schema`, and in the review of #4 (PR #13) for engines.*
+
+`Rule` and `Schema` support pickling and `copy.deepcopy`, rebuilding their read-only mappings, so
+applications can copy or cache objects that hold them. An engine originally failed both, because
+its `__setattr__` always raises. Now `copy.copy()` and `copy.deepcopy()` return the engine itself,
+which is correct for an immutable object, and pickling rebuilds it from its schema, ambient values
+and bound dimensions. Calling `__init__` a second time on a built engine raises `AttributeError`, so
+an engine shared across threads can't be changed in place. `bind()` returns an instance of the
+engine's own class, so subclasses keep their type.
+
+## Project
+
+### D17. Licensing and contributions: Apache-2.0 with a DCO
+
+*Decided when the project was scaffolded.*
+
+Apache-2.0 rather than MIT for its explicit patent grant and patent-retaliation clause: contributors
+are likely to work for companies that hold patents, and the grant protects every user. Contributions
+come in under the same license (Apache-2.0 §5), and each commit is signed off under the Developer
+Certificate of Origin, which certifies the contributor has the right to submit it. A CLA was turned
+down as heavier than the project needs and off-putting to contributors.
+
+### D18. Python 3.11 and later, no runtime dependencies
+
+*Decided when the project was scaffolded.*
+
+3.11 is the oldest CPython still maintained. `requires-python` has no upper bound, because upper
+bounds cause resolution trouble for users. The core has no dependencies; YAML support is an
+optional extra imported lazily.

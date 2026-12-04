@@ -135,6 +135,7 @@ class TestErrors:
             graticule.IncompleteQueryError,
             graticule.UnknownDimensionError,
             graticule.AmbientOverrideError,
+            graticule.RebindError,
             graticule.UnknownKeyError,
             graticule.ResolverError,
             graticule.UnknownSchemeError,

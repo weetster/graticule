@@ -2,11 +2,13 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from graticule.engine import Graticule
 from graticule.errors import (
     AmbientOverrideError,
     AmbiguityError,
     GraticuleError,
     IncompleteQueryError,
+    RebindError,
     RefError,
     ResolverError,
     SchemaError,
@@ -28,8 +30,10 @@ __all__ = [
     "AmbientOverrideError",
     "AmbiguityError",
     "Dimension",
+    "Graticule",
     "GraticuleError",
     "IncompleteQueryError",
+    "RebindError",
     "Ref",
     "RefError",
     "ResolverError",
