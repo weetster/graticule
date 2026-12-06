@@ -5,14 +5,20 @@ Every exception the library raises derives from :class:`GraticuleError`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from graticule.model import Rule
 
 __all__ = [
     "AmbientOverrideError",
     "AmbiguityError",
     "GraticuleError",
     "IncompleteQueryError",
+    "RebindError",
     "RefError",
     "ResolverError",
     "SchemaError",
@@ -67,23 +73,70 @@ class RefError(GraticuleError, ValueError):
 
 
 class UndefinedError(GraticuleError):
-    """No rule for the key matches the query (a gap)."""
+    """No rule for the key matches the query (a gap).
+
+    ``key`` is the key and ``cell`` the full query, in the schema's dimension order.
+    """
+
+    key: str
+    cell: Mapping[str, str]
+
+    def __init__(self, key: str, cell: Mapping[str, str]) -> None:
+        self.key = key
+        self.cell = MappingProxyType(dict(cell))
+        super().__init__(f"{key} @ {format_assignment(self.cell)}: no rule matches")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.key, dict(self.cell)))
 
 
 class AmbiguityError(GraticuleError):
-    """More than one maximal rule matches the query."""
+    """More than one maximal rule matches the query.
+
+    ``rules`` holds every competing maximal rule, in document order. The message suggests the
+    ``when`` of a rule that would dominate them all.
+    """
+
+    key: str
+    cell: Mapping[str, str]
+    rules: tuple[Rule, ...]
+
+    def __init__(self, key: str, cell: Mapping[str, str], rules: Iterable[Rule]) -> None:
+        self.key = key
+        self.cell = MappingProxyType(dict(cell))
+        self.rules = tuple(rules)
+        # The union of the competing `when`s is consistent (they all agree with the cell) and
+        # strictly contains each of them, so a rule with that `when` dominates every one.
+        union = {name: value for rule in self.rules for name, value in rule.when.items()}
+        intersection = {name: self.cell[name] for name in self.cell if name in union}
+        lines = [
+            f"{key} @ {format_assignment(self.cell)}: "
+            f"{len(self.rules)} rules match and none is more specific than the others:"
+        ]
+        for rule in self.rules:
+            where = f"  ({rule.source})" if rule.source is not None else ""
+            lines.append(f"  {format_assignment(rule.when)}{where}")
+        lines.append(f"add a rule for {format_assignment(intersection)} to decide")
+        super().__init__("\n".join(lines))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.key, dict(self.cell), self.rules))
 
 
 class IncompleteQueryError(GraticuleError):
-    """A lookup omitted a declared dimension."""
+    """A lookup omitted a declared dimension, or construction omitted an ambient one."""
 
 
 class UnknownDimensionError(GraticuleError):
-    """A query or binding named a dimension the schema does not declare."""
+    """A query, binding or ambient mapping named a dimension or value that is not valid there."""
 
 
 class AmbientOverrideError(GraticuleError):
-    """A lookup tried to set an ambient dimension."""
+    """A lookup or binding tried to set an ambient dimension."""
+
+
+class RebindError(GraticuleError):
+    """A bound view was asked to set a dimension it has already fixed with :meth:`bind`."""
 
 
 class UnknownKeyError(GraticuleError):
@@ -96,3 +149,8 @@ class ResolverError(GraticuleError):
 
 class UnknownSchemeError(GraticuleError):
     """No resolver is registered for a reference's scheme."""
+
+
+def format_assignment(assignment: Mapping[str, str]) -> str:
+    """Format a cell or a ``when`` as ``{env: production, site: cloud}``."""
+    return "{" + ", ".join(f"{name}: {value}" for name, value in assignment.items()) + "}"

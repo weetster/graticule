@@ -20,3 +20,10 @@ All notable changes to this project are documented here. The format is based on
 - The error hierarchy: `GraticuleError` and its subclasses from DESIGN.md §10, including
   `RefError` for malformed references.
 - `Rule` and `Schema` support pickling and `copy.deepcopy`.
+- `Graticule`, the resolution engine. Build one with `Graticule.from_dict()` (optionally fixing
+  ambient dimensions), look values up with `resolve()`, which picks the most specific matching
+  rule, and narrow it with `bind()`. Engines are immutable and safe to share.
+- Clear errors when a lookup fails: `UndefinedError` for a gap, `AmbiguityError` when rules tie
+  (with a suggestion for a rule that would settle it), and `RebindError` when a bound view is
+  asked to change a dimension it already fixed.
+- `DECISIONS.md`, a log of design decisions and the reasons for them.
