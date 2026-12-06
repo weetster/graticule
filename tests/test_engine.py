@@ -412,19 +412,26 @@ class TestQueryErrors:
             prod_cloud.resolve("nope", env="staging")
 
     @pytest.mark.parametrize(
-        ("key", "declared"),
+        ("key", "declared", "error"),
         [
-            ("nope", {}),
-            ("db.host", {"x": "y"}),
-            ("db.host", {}),
-            ("db.host", {"env": "staging"}),
+            pytest.param("nope", {}, UnknownKeyError, id="UnknownKeyError"),
+            pytest.param("db.host", {"x": "y"}, UnknownDimensionError, id="UnknownDimensionError"),
+            pytest.param("db.host", {}, IncompleteQueryError, id="IncompleteQueryError"),
+            pytest.param(
+                "db.host", {"env": "staging"}, AmbientOverrideError, id="AmbientOverrideError"
+            ),
         ],
     )
     def test_every_error_is_a_graticule_error(
-        self, prod_cloud: Graticule, key: str, declared: dict[str, str]
+        self,
+        prod_cloud: Graticule,
+        key: str,
+        declared: dict[str, str],
+        error: type[GraticuleError],
     ) -> None:
-        with pytest.raises(GraticuleError):
+        with pytest.raises(GraticuleError) as excinfo:
             prod_cloud.resolve(key, **declared)
+        assert type(excinfo.value) is error
 
 
 # -- construction and ambient values ----------------------------------------------------------
@@ -584,14 +591,23 @@ class TestBind:
             prod_cloud.bind(component="worker", region="eu")
         assert dict(prod_cloud.fixed) == PROD_CLOUD
 
-    def test_view_errors_name_the_full_cell(self, prod_cloud: Graticule) -> None:
+    def test_view_errors_name_the_full_cell(self) -> None:
         g = Graticule.from_dict(
-            {"dimensions": DESIGN_DOC["dimensions"], "keys": {"k": [{"when": {}, "value": 1}]}},
+            {
+                "dimensions": DESIGN_DOC["dimensions"],
+                "keys": {"k": [{"when": {"component": "manager"}, "value": 1}]},
+            },
             ambient=PROD_CLOUD,
         ).bind(component="worker")
-        assert g.resolve("k", connection="direct") == 1
-        with pytest.raises(UnknownKeyError):
-            g.resolve("db.host", connection="direct")
+        with pytest.raises(UndefinedError) as excinfo:
+            g.resolve("k", connection="direct")
+        cell = {**PROD_CLOUD, "connection": "direct", "component": "worker"}
+        assert excinfo.value.key == "k"
+        assert dict(excinfo.value.cell) == cell
+        assert error_message(excinfo) == (
+            "k @ {env: production, site: cloud, connection: direct, component: worker}: "
+            "no rule matches"
+        )
 
 
 # -- immutability and sharing -----------------------------------------------------------------

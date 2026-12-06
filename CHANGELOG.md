@@ -20,16 +20,10 @@ All notable changes to this project are documented here. The format is based on
 - The error hierarchy: `GraticuleError` and its subclasses from DESIGN.md §10, including
   `RefError` for malformed references.
 - `Rule` and `Schema` support pickling and `copy.deepcopy`.
-- `Graticule`, the resolution engine: `Graticule.from_dict(data, ambient=...)` (or
-  `Graticule(schema, ambient=...)`), `resolve(key, **declared)` selecting the most specific rule,
-  `bind(**declared)` views, and the `dimensions`, `keys` and `fixed` properties. `ambient=None`
-  gives an unbound engine. `resolve()` returns a deep copy of list and mapping values.
-- `RebindError`, raised when a bound view is asked to set a dimension it already fixed.
-- `UndefinedError` and `AmbiguityError` carry the `key` and `cell`; `AmbiguityError` also carries
-  the competing `rules` and its message suggests the `when` of a rule that would decide them.
-- The engine deep-copies values when it is built, so changing the document passed to
-  `from_dict` (or the values in a hand-built `Schema`) no longer changes the engine. Values that
-  `copy.deepcopy` cannot handle, such as `MappingProxyType`, are copied structurally.
-- `Graticule(schema)` checks a hand-built `Schema` and raises `SchemaError` listing every problem.
-- Engines and bound views support `copy`, `copy.deepcopy` (both return the engine) and pickling.
+- `Graticule`, the resolution engine. Build one with `Graticule.from_dict()` (optionally fixing
+  ambient dimensions), look values up with `resolve()`, which picks the most specific matching
+  rule, and narrow it with `bind()`. Engines are immutable and safe to share.
+- Clear errors when a lookup fails: `UndefinedError` for a gap, `AmbiguityError` when rules tie
+  (with a suggestion for a rule that would settle it), and `RebindError` when a bound view is
+  asked to change a dimension it already fixed.
 - `DECISIONS.md`, a log of design decisions and the reasons for them.
