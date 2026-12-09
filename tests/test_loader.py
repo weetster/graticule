@@ -424,3 +424,187 @@ def test_import_graticule_does_not_need_pyyaml() -> None:
         "assert graticule.Graticule.from_dict(doc).resolve('k') == 1\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# -- review of #14: regressions ----------------------------------------------------------------
+
+
+def test_loaded_data_is_what_safe_load_returns() -> None:
+    # The locating loader only records lines; the document itself must be unchanged (D23).
+    import yaml
+
+    from graticule.loader import _locating_loader
+
+    text = FIXTURE.read_text(encoding="utf-8") + textwrap.dedent(
+        """
+        extra:
+          base: &base { a: 1, "=": 2 }
+          merged: { <<: *base, a: 3 }
+          seq_merge: { <<: [{ b: 1 }, { c: 2 }] }
+          when: 2024-01-01
+          binary: !!binary aGVsbG8=
+          set: !!set { x, y }
+          omap: !!omap [ { k: v } ]
+          loop: &loop [*loop]
+        """
+    )
+    loader = _locating_loader()(io.StringIO(text), "<test>")
+    try:
+        ours = loader.get_single_data()
+    finally:
+        loader.dispose()
+    theirs = yaml.safe_load(text)
+    assert ours["extra"].pop("loop")[0] is not None
+    theirs["extra"].pop("loop")
+    assert ours == theirs
+    assert type(ours) is dict
+    assert type(ours["keys"]["db.user"]) is list
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"\x80dimensions: {}\nkeys: {}\n", b"dimensions: {}\nkeys: {}\n\x00"],
+    ids=["bad-byte", "nul"],
+)
+def test_bad_characters_are_schema_errors(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_bytes(data)
+    ((line, location, message),) = problems(path)
+    assert (line, location) == (None, "")
+    assert message.startswith(f"invalid YAML in {path}: ")
+    ((_, _, message),) = problems(io.BytesIO(data))
+    assert message.startswith("invalid YAML in <stream>: ")
+
+
+def test_bad_character_in_a_text_stream_is_a_schema_error() -> None:
+    assert len(problems(io.StringIO("\x00dimensions: {}\n"))) == 1
+
+
+def test_many_aliases_load_in_linear_time(tmp_path: Path) -> None:
+    # "Billion laughs": nine levels of nine aliases each would expand to 9**9 paths.
+    lines = ["dimensions: {}", "anchors:", "  - &l0 [x]"]
+    lines += [f"  - &l{n} [{', '.join([f'*l{n - 1}'] * 9)}]" for n in range(1, 10)]
+    lines += ["keys:", "  k:", "    - when: {}", "      value: *l9"]
+    path = write(tmp_path, "\n".join(lines) + "\n")
+    ((line, location, _),) = problems(path)  # finishes at once; only `anchors` is wrong
+    assert (line, location) == (2, "anchors")
+
+
+def test_dotted_key_names_keep_their_own_lines(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions:
+          env: { values: [a, b] }
+        keys:
+          db:
+            - { when: {}, value: 1 }
+          db.host:
+            - { when: {}, value: 1 }
+            - { when: { env: zz }, value: 2 }
+          db:
+            - { when: {}, value: 3 }
+        """,
+    )
+    assert [(line, location) for line, location, _ in problems(path)] == [
+        (8, "keys.db.host[1].when.env"),
+        (9, "keys.db"),
+    ]
+
+
+def test_equals_key_loads_as_with_safe_load(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - when: {}
+              value: { =: 1 }
+        """,
+    )
+    assert load_schema(path).keys["k"][0].value == {"=": 1}
+
+
+def test_duplicate_in_an_anchored_mapping_is_reported_once(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - &r0 { when: {}, value: 1, value: 2 }
+          j: [*r0]
+        """,
+    )
+    assert problems(path) == [(4, "keys.k[0].value", "duplicate key 'value'")]
+
+
+def test_aliased_rule_points_at_its_definition(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          a:
+            - &r { when: {}, value: 1 }
+          b:
+            - *r
+        """,
+    )
+    schema = load_schema(path)
+    assert schema.keys["a"][0].source == SourceLocation(str(path), 4)
+    assert schema.keys["b"][0].source == SourceLocation(str(path), 4)
+
+
+def test_merged_rule_takes_its_own_value_and_line(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        base: &base { when: {}, value: 1 }
+        keys:
+          k:
+            - <<: *base
+              value: 2
+              bogus: 3
+        """,
+    )
+    with pytest.raises(SchemaError) as info:
+        load_schema(path)
+    assert [(p.source.line if p.source else None, p.location) for p in info.value.problems] == [
+        (2, "base"),
+        (7, "keys.k[0].bogus"),
+    ]
+
+
+def test_rule_built_by_merge_uses_the_explicit_value(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - <<: { when: {}, value: 1 }
+              value: 2
+        """,
+    )
+    rule = load_schema(path).keys["k"][0]
+    assert rule.value == 2
+    assert rule.source == SourceLocation(str(path), 4)
+
+
+def test_pathlib_source_keeps_the_path_text() -> None:
+    rule = load_schema(FIXTURE).keys["db.user"][0]
+    assert rule.source == SourceLocation(str(FIXTURE), 9)
+
+
+def test_large_file_loads_quickly(tmp_path: Path) -> None:
+    import time
+
+    keys = "".join(f"  k{i}:\n    - {{ when: {{}}, value: {i} }}\n" for i in range(5000))
+    path = write(tmp_path, f"dimensions: {{}}\nkeys:\n{keys}")
+    start = time.perf_counter()
+    schema = load_schema(path)
+    assert time.perf_counter() - start < 10  # was quadratic: minutes at this size
+    assert schema.keys["k4999"][0].source == SourceLocation(str(path), 2 + 2 * 4999 + 2)

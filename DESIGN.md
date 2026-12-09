@@ -144,14 +144,19 @@ is missing, `load` raises `ImportError` with the install command (see DECISIONS.
 
 - Only PyYAML's safe loader is used. Tags that build Python objects are rejected.
 - Every rule records where it was written (`graticule.yaml:23`, the line of its `- when:`), as
-  `rule.source`, for `explain()` and error messages. The path is kept as it was given.
+  `rule.source`, for `explain()` and error messages. The path is kept as it was given. A rule
+  reached through a YAML alias (`- *rule`) reports the line where it is defined.
 - Every validation problem also carries the file and line (`problem.source`), and problems are
   listed in line order. A problem with no line of its own, such as a missing field, is placed at
   the mapping that lacks it.
 - A key repeated within one YAML mapping is an error. PyYAML would otherwise keep the last one
-  silently, which is "last rule wins" (DECISIONS.md D20). Merge keys (`<<: *anchor`) are allowed.
+  silently, which is "last rule wins" (DECISIONS.md D20). Merge keys (`<<: *anchor`) are allowed,
+  and a mapping's own keys override merged ones. When several merged mappings set the same field,
+  PyYAML's merge order decides (DECISIONS.md D23).
 - Invalid YAML, or a file holding more than one document, raises `SchemaError` with the line of
-  the syntax error. A missing file raises the usual `OSError`.
+  the syntax error. A character that YAML does not allow raises `SchemaError` without a line. A
+  missing file raises the usual `OSError`.
+- Loading takes time linear in the size of the file, however many aliases it uses.
 
 Values are opaque: strings, numbers, booleans, null, lists, and mappings are returned as written. A
 mapping whose only key is `ref` is a reference. Its value must be a string of the form `scheme:path`,

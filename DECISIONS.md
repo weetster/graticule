@@ -222,7 +222,7 @@ run in a subprocess where `import yaml` fails, and `Graticule.load` is checked t
 
 ### D22. Source lines come from a walk over PyYAML's node tree
 
-*Decided in #5.*
+*Decided in #5. Superseded by D23.*
 
 The loader composes the YAML node tree with the safe loader, walks it to record the line of every
 location (spelled the way validation spells them, such as `keys.db.user[2].when.env`), and then
@@ -231,6 +231,63 @@ location into a `SourceLocation`, which it attaches to rules and problems. Valid
 format-agnostic, and a later loader (for TOML or JSON) only has to supply its own `locate`.
 Turned down: a custom constructor that returns mapping and string subclasses carrying their marks.
 Those subclasses would leak into rule values, against D1.
+
+### D23. Source lines come from a side table filled by PyYAML's own constructors
+
+*Decided in the review of #5 (PR #14). Supersedes D22.*
+
+The review of PR #14 found that D22's separate walk over the node tree, matched to problems by
+location strings, caused several bugs:
+
+- **Exponential cost.** The walk expanded every alias, so a small "billion laughs" file
+  effectively hung. `yaml.safe_load` builds the same file in milliseconds.
+- **Quadratic cost.** Each lookup scanned every recorded location.
+- **Wrong lines for dotted names.** Prefix matching on strings confused sibling keys such as `db`
+  and `db.host`.
+- **Repeated reports.** A repeated key inside an anchored mapping was reported once per alias.
+- **Different data.** An unquoted `=` key loaded differently from `yaml.safe_load`.
+- **Escaping errors.** Invalid bytes escaped as PyYAML's `ReaderError`, because the loader was
+  created outside the error handling.
+
+Options considered:
+
+- **A. Patch the walk.** Memoise it per node, and index locations as a tree instead of strings.
+  This fixes the bugs but keeps a second traversal that has to mirror PyYAML's construction:
+  merge keys, `=` keys and aliases.
+- **B. ruamel.yaml's round-trip loader.** It records positions (`.lc.line`, `.lc.key()`) and
+  rejects duplicate keys by default, with no custom loader code. Turned down: it is a much heavier
+  dependency with a history of API churn. Its `CommentedMap` and `CommentedSeq` types would leak
+  into rule values unless converted back to plain data (D1).
+- **C. A `SafeLoader` subclass whose map and seq constructors record lines.** *Chosen.* PyYAML
+  builds the document itself, so the data is exactly what `yaml.safe_load` returns, and each
+  mapping and list is built once however many aliases point at it. The constructors record
+  `id(container) -> line` and `(id(container), key or index) -> line` in a side table. Lookup is
+  one dict access.
+
+`parse_schema`'s `locate` hook now takes the container and the key in question, not a location
+string: `locate(container)` or `locate(container, key)`. The validator already holds both when it
+reports a problem.
+
+Registering constructors with `add_constructor` on a subclass is PyYAML's documented extension
+point, and `construct_mapping` and `construct_sequence` are used as its documentation shows. One
+detail is borrowed from PyYAML's internals: the constructors yield the empty container before
+filling it, as `SafeConstructor` does, so recursive aliases still work. A test checks that the
+loaded data equals `yaml.safe_load`'s output, to catch a PyYAML change that breaks this. Keying by
+`id()` is safe because the loaded document stays alive while it is validated.
+
+Consequences, also in DESIGN.md §4:
+
+- **Aliased rules.** A rule reached through an alias (`- *rule`) reports the line where it is
+  defined, since it is the same object.
+- **Repeated keys.** Each one is reported once, at its own line and under the first path that
+  reaches its mapping.
+- **Merge keys.** Several sources merged into one mapping (`<<: [*a, *b]`) that set the same
+  field are decided by PyYAML's merge order, not reported. A mapping's own keys still override
+  merged ones, which is the point of merging. Rejecting conflicting merges would mean
+  reimplementing PyYAML's merge handling, so merges are left as YAML defines them. Authors who
+  want no precedence at all should not merge rules.
+- **Bad bytes.** A character not allowed in YAML gives a `SchemaError` without a line, because
+  PyYAML reports only a character position.
 
 ## Project
 
