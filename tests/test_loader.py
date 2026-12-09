@@ -302,8 +302,8 @@ def test_duplicate_keys_are_errors_not_last_wins(tmp_path: Path) -> None:
         """,
     )
     assert problems(path) == [
-        (7, "keys.db.host", "duplicate key 'db.host'"),
-        (10, "keys.db.host[0].value", "duplicate key 'value'"),
+        (7, "keys.db.host", "duplicate key 'db.host': the same key is on line 4"),
+        (10, "keys.db.host[0].value", "duplicate key 'value': the same key is on line 9"),
     ]
 
 
@@ -326,21 +326,63 @@ def test_duplicate_keys_are_reported_with_validation_problems(tmp_path: Path) ->
     ]
 
 
-def test_merge_keys_are_not_duplicates(tmp_path: Path) -> None:
+def test_merge_keys_are_rejected(tmp_path: Path) -> None:
     path = write(
         tmp_path,
         """
         dimensions:
           env: { values: [a, b] }
-        base: &base { when: {}, value: 1 }
         keys:
           k:
-            - <<: *base
+            - <<: { when: {}, value: 1 }
               value: 2
+          j:
+            - <<: [{ when: {} }, { value: 1 }]
         """,
     )
-    # The merge itself is fine; only the stray top-level `base` is an error.
-    assert problems(path) == [(3, "base", "unknown field (expected one of: dimensions, keys)")]
+    message = "merge keys (<<) are not supported; write the fields out in full"
+    assert problems(path) == [
+        (5, "keys.k[0]['<<']", message),
+        (8, "keys.j[0]['<<']", message),
+    ]
+
+
+def test_merge_of_merges_reports_only_the_merges(tmp_path: Path) -> None:
+    # Review of PR #14: merging a mapping that itself merges made a false "duplicate key".
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - <<: &b { <<: { when: {}, value: 1 }, value: 2 }
+          j:
+            - *b
+        """,
+    )
+    assert [(line, location) for line, location, _ in problems(path)] == [
+        (4, "keys.k[0]['<<']['<<']"),
+        (4, "keys.k[0]['<<']"),
+    ]
+
+
+def test_duplicate_inside_a_merge_source_is_reported(tmp_path: Path) -> None:
+    # Review of PR #14: a mapping used only through `<<` was never checked.
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - <<: { when: {},
+                    value: one,
+                    value: two }
+        """,
+    )
+    assert [(line, location) for line, location, _ in problems(path)] == [
+        (4, "keys.k[0]['<<']"),
+        (6, "keys.k[0]['<<'].value"),
+    ]
 
 
 def test_merged_rule_loads(tmp_path: Path) -> None:
@@ -433,7 +475,7 @@ def test_loaded_data_is_what_safe_load_returns() -> None:
     # The locating loader only records lines; the document itself must be unchanged (D23).
     import yaml
 
-    from graticule.loader import _locating_loader
+    from graticule._yamlloader import LocatingLoader
 
     text = FIXTURE.read_text(encoding="utf-8") + textwrap.dedent(
         """
@@ -448,7 +490,7 @@ def test_loaded_data_is_what_safe_load_returns() -> None:
           loop: &loop [*loop]
         """
     )
-    loader = _locating_loader()(io.StringIO(text), "<test>")
+    loader = LocatingLoader(io.StringIO(text), "<test>")
     try:
         ours = loader.get_single_data()
     finally:
@@ -481,13 +523,29 @@ def test_bad_character_in_a_text_stream_is_a_schema_error() -> None:
 
 
 def test_many_aliases_load_in_linear_time(tmp_path: Path) -> None:
-    # "Billion laughs": nine levels of nine aliases each would expand to 9**9 paths.
+    # "Billion laughs": nine levels of nine aliases each would expand to 9**9 paths. Run in a
+    # subprocess with a timeout, so that a regression fails instead of hanging the test run.
     lines = ["dimensions: {}", "anchors:", "  - &l0 [x]"]
     lines += [f"  - &l{n} [{', '.join([f'*l{n - 1}'] * 9)}]" for n in range(1, 10)]
     lines += ["keys:", "  k:", "    - when: {}", "      value: *l9"]
     path = write(tmp_path, "\n".join(lines) + "\n")
-    ((line, location, _),) = problems(path)  # finishes at once; only `anchors` is wrong
-    assert (line, location) == (2, "anchors")
+    code = (
+        "import sys\n"
+        "from graticule import SchemaError\n"
+        "from graticule.loader import load_schema\n"
+        "try:\n"
+        "    load_schema(sys.argv[1])\n"
+        "except SchemaError as exc:\n"
+        "    print([(p.source.line, p.location) for p in exc.problems])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.stdout.strip() == "[(2, 'anchors')]"  # only `anchors` is wrong
 
 
 def test_dotted_key_names_keep_their_own_lines(tmp_path: Path) -> None:
@@ -537,7 +595,50 @@ def test_duplicate_in_an_anchored_mapping_is_reported_once(tmp_path: Path) -> No
           j: [*r0]
         """,
     )
-    assert problems(path) == [(4, "keys.k[0].value", "duplicate key 'value'")]
+    assert problems(path) == [
+        (4, "keys.k[0].value", "duplicate key 'value': the same key is on line 4")
+    ]
+
+
+def test_duplicate_in_a_dropped_mapping_has_a_real_location(tmp_path: Path) -> None:
+    # Review of PR #14: a mapping not in the final document was reported at "?".
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k: { a: 1, a: 2 }
+          k: []
+          x: !!omap [{ k: { b: 1, b: 2 } }]
+        """,
+    )
+    found = problems(path)
+    assert [(line, location) for line, location, message in found if "duplicate" in message] == [
+        (3, "keys.k.a"),
+        (4, "keys.k"),
+        (5, "keys.x[0].k.b"),
+    ]
+
+
+def test_keys_written_differently_but_equal_are_duplicates(tmp_path: Path) -> None:
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k:
+            - when: {}
+              value: { 1: a, 0x1: b }
+            - when: { }
+              value: { true: c, yes: d, =: e, "=": f }
+        """,
+    )
+    assert problems(path) == [
+        (5, "keys.k[0].value[1]", "duplicate key '0x1': the same key ('1') is on line 5"),
+        (6, "keys.k[1].when", "duplicates the when of keys.k[0]"),
+        (7, "keys.k[1].value[True]", "duplicate key 'yes': the same key ('true') is on line 7"),
+        (7, "keys.k[1].value['=']", "duplicate key '=': the same key is on line 7"),
+    ]
 
 
 def test_aliased_rule_points_at_its_definition(tmp_path: Path) -> None:
@@ -557,54 +658,64 @@ def test_aliased_rule_points_at_its_definition(tmp_path: Path) -> None:
     assert schema.keys["b"][0].source == SourceLocation(str(path), 4)
 
 
-def test_merged_rule_takes_its_own_value_and_line(tmp_path: Path) -> None:
-    path = write(
-        tmp_path,
-        """
-        dimensions: {}
-        base: &base { when: {}, value: 1 }
-        keys:
-          k:
-            - <<: *base
-              value: 2
-              bogus: 3
-        """,
-    )
-    with pytest.raises(SchemaError) as info:
-        load_schema(path)
-    assert [(p.source.line if p.source else None, p.location) for p in info.value.problems] == [
-        (2, "base"),
-        (7, "keys.k[0].bogus"),
-    ]
-
-
-def test_rule_built_by_merge_uses_the_explicit_value(tmp_path: Path) -> None:
-    path = write(
-        tmp_path,
-        """
-        dimensions: {}
-        keys:
-          k:
-            - <<: { when: {}, value: 1 }
-              value: 2
-        """,
-    )
-    rule = load_schema(path).keys["k"][0]
-    assert rule.value == 2
-    assert rule.source == SourceLocation(str(path), 4)
-
-
 def test_pathlib_source_keeps_the_path_text() -> None:
     rule = load_schema(FIXTURE).keys["db.user"][0]
     assert rule.source == SourceLocation(str(FIXTURE), 9)
 
 
-def test_large_file_loads_quickly(tmp_path: Path) -> None:
+def test_large_file_loads_in_time_proportional_to_safe_load(tmp_path: Path) -> None:
+    # Compared with yaml.safe_load on the same text, so slow machines don't matter. A quadratic
+    # loader was over 6 times slower than safe_load at this size; this one is about as fast.
     import time
 
-    keys = "".join(f"  k{i}:\n    - {{ when: {{}}, value: {i} }}\n" for i in range(5000))
-    path = write(tmp_path, f"dimensions: {{}}\nkeys:\n{keys}")
-    start = time.perf_counter()
+    import yaml
+
+    keys = "".join(f"  k{i}:\n    - {{ when: {{}}, value: {i} }}\n" for i in range(2000))
+    text = f"dimensions: {{}}\nkeys:\n{keys}"
+    path = write(tmp_path, text)
+
+    def best(load: Any) -> float:
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            load()
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    ours = best(lambda: load_schema(path))
+    theirs = best(lambda: yaml.safe_load(text))
+    assert ours < 3 * theirs + 0.2
     schema = load_schema(path)
-    assert time.perf_counter() - start < 10  # was quadratic: minutes at this size
-    assert schema.keys["k4999"][0].source == SourceLocation(str(path), 2 + 2 * 4999 + 2)
+    assert schema.keys["k1999"][0].source == SourceLocation(str(path), 4 + 2 * 1999)
+
+
+def test_omap_items_have_lines(tmp_path: Path) -> None:
+    # Review of PR #14: problems inside !!omap and !!pairs lists had no line.
+    path = write(
+        tmp_path,
+        """
+        dimensions: {}
+        keys:
+          k: !!omap
+            - x: 1
+            - y: 2
+          j: !!pairs [{ x: 1 }]
+        """,
+    )
+    assert [(line, location) for line, location, _ in problems(path)] == [
+        (4, "keys.k[0]"),
+        (5, "keys.k[1]"),
+        (6, "keys.j[0]"),
+    ]
+
+
+def test_deep_nesting_is_a_schema_error(tmp_path: Path) -> None:
+    path = write(tmp_path, "dimensions: {}\nkeys: " + "[" * 5000 + "]" * 5000 + "\n")
+    ((line, location, message),) = problems(path)
+    assert (line, location) == (None, "")
+    assert message.endswith("nested too deeply to read")
+
+
+def test_from_dict_rules_have_no_source() -> None:
+    schema = parse_schema(DESIGN_EXAMPLE)
+    assert all(rule.source is None for rules in schema.keys.values() for rule in rules)

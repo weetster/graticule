@@ -150,12 +150,16 @@ is missing, `load` raises `ImportError` with the install command (see DECISIONS.
   listed in line order. A problem with no line of its own, such as a missing field, is placed at
   the mapping that lacks it.
 - A key repeated within one YAML mapping is an error. PyYAML would otherwise keep the last one
-  silently, which is "last rule wins" (DECISIONS.md D20). Merge keys (`<<: *anchor`) are allowed,
-  and a mapping's own keys override merged ones. When several merged mappings set the same field,
-  PyYAML's merge order decides (DECISIONS.md D23).
+  silently, which is "last rule wins" (DECISIONS.md D20). Keys that are equal once read count as
+  repeated even when written differently, such as `1` and `0x1`. Each repeat is reported once, at
+  its own line, naming the line of the first.
+- YAML merge keys (`<<: *anchor`) are an error. PyYAML decides fields set by several merged
+  mappings by an order that is not stable, which would be precedence by accident (DECISIONS.md
+  D24). Sharing fields between rules is meant to become a feature of Graticule itself (§11).
+  Anchors and aliases without `<<` are fine.
 - Invalid YAML, or a file holding more than one document, raises `SchemaError` with the line of
-  the syntax error. A character that YAML does not allow raises `SchemaError` without a line. A
-  missing file raises the usual `OSError`.
+  the syntax error. A character that YAML does not allow, or nesting too deep to read, raises
+  `SchemaError` without a line. A missing file raises the usual `OSError`.
 - Loading takes time linear in the size of the file, however many aliases it uses.
 
 Values are opaque: strings, numbers, booleans, null, lists, and mappings are returned as written. A
@@ -456,6 +460,10 @@ These are deliberately out of v1, and the v1 design should not preclude them.
       db.port: 6432
       db.sslmode: require
   ```
+- **Shared fields between rules.** A first-class way for several rules to share fields, in place
+  of YAML merge keys, which are rejected (§4). Its semantics would be Graticule's own and the
+  same in every file format, with conflicts reported rather than decided by order. It may fall
+  out of grouping and set conditions above, or need syntax of its own.
 - **Async resolvers.** An `AsyncResolver` protocol and `await g.aresolve(...)`.
 - **Typed keys.** Declare a key's type in the schema and validate every rule's value at load time.
 - **Multiple files.** Splitting dimensions and keys across files, merged at load with duplicate

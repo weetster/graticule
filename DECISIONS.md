@@ -234,7 +234,8 @@ Those subclasses would leak into rule values, against D1.
 
 ### D23. Source lines come from a side table filled by PyYAML's own constructors
 
-*Decided in the review of #5 (PR #14). Supersedes D22.*
+*Decided in the review of #5 (PR #14). Supersedes D22. Merge keys and the reason `id()` keys are
+safe are revised by D24.*
 
 The review of PR #14 found that D22's separate walk over the node tree, matched to problems by
 location strings, caused several bugs:
@@ -288,6 +289,53 @@ Consequences, also in DESIGN.md §4:
   want no precedence at all should not merge rules.
 - **Bad bytes.** A character not allowed in YAML gives a `SchemaError` without a line, because
   PyYAML reports only a character position.
+
+### D24. YAML merge keys are rejected, and YAML-level checks run while composing
+
+*Decided in the second review of #5 (PR #14). Revises D20 and D23 on merge keys.*
+
+D20 and D23 allowed merge keys (`<<: *anchor`), leaving fields set by several merged mappings to
+"PyYAML's merge order". The second review showed there is no such order to rely on. PyYAML 6.0.4
+removes repeated merged keys by the identity of the key strings, so whether two merged mappings
+share a key object, which depends on CPython's string caching, decides which value wins. In the
+review's example, two fields merged from the same two mappings had opposite winners. That is "last
+rule wins" picked by accident, against DESIGN.md §2 and §5. Merges were also behind every bug in
+both reviews:
+
+- **A false repeat.** Merging a mapping that itself merges changed the inner mapping before it
+  was checked, so a valid file reported a repeated key.
+- **Missed repeats.** A repeated key inside a mapping used only through `<<` was never checked.
+
+Options considered:
+
+- **A. Keep merges and report a field set by more than one merged mapping**, unless the mapping
+  sets it itself. This fixes the accident, but Graticule would still depend on YAML's merge
+  semantics, which YAML 1.2 dropped. Other file formats would have no equivalent.
+- **B. Reject merge keys.** *Chosen.* Sharing fields between rules should be a feature of
+  Graticule, defined the same way for every file format, not a quirk of one parser. It is listed
+  as a future extension in DESIGN.md §11. Anchors and aliases without `<<` are unaffected: an
+  alias is the same value, not a combination.
+
+How the loader changed:
+
+- **Checks while composing.** Repeated keys and merge keys are found in `compose_mapping_node`,
+  once per mapping, before PyYAML merges or builds anything. Equal keys are compared as read
+  (`1` and `0x1` repeat; so do `1` and `true`, which are equal in Python).
+- **Paths from parent links.** `compose_node` records each node's parent where it is defined, so
+  every reported location is a real path, even for a mapping the final document drops.
+  Previously such a location came out as `?`.
+- **Lines inside `!!omap` and `!!pairs`.** These lists record lines too.
+- **Deep nesting.** Nesting too deep to read raises `SchemaError`, not `RecursionError`.
+- **Typing.** The loader class lives in the private module `graticule._yamlloader`, which
+  subclasses `yaml.SafeLoader` directly and is imported only when a file is loaded. mypy now
+  checks it against the PyYAML stubs. Two overrides carry `type: ignore`, because the stubs
+  declare `compose_node`'s `index` and `compose_mapping_node`'s `anchor` with the wrong types.
+
+Correction to D23: keying the side table by `id()` is safe for a different reason than D23 gave.
+Containers that PyYAML builds and then drops, such as the value of an overridden key, are not
+part of the loaded document. They stay alive because PyYAML's constructor keeps every object it
+builds until loading ends, so no id is reused while the table is filled. Validation only asks
+about containers in the document, which the caller holds.
 
 ## Project
 
