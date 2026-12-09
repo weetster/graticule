@@ -17,6 +17,7 @@ from graticule.errors import (
     UnknownKeyError,
     format_assignment,
 )
+from graticule.loader import YamlSource, load_schema
 from graticule.model import Dimension, Ref, Rule, Schema
 from graticule.schema import check_schema, parse_schema
 
@@ -29,10 +30,10 @@ _IMMUTABLE = (str, int, float, bool, type(None), bytes, Ref)
 class Graticule:
     """An immutable engine that selects one value per key from a validated schema.
 
-    Construct one with :meth:`from_dict`, or from an already validated :class:`Schema`.
-    With ``ambient`` given, every ambient dimension is fixed to the given value and lookups
-    supply only the declared dimensions. With ``ambient=None`` the engine is *unbound*: every
-    dimension, ambient or not, is supplied per lookup.
+    Construct one with :meth:`load` or :meth:`from_dict`, or from an already validated
+    :class:`Schema`. With ``ambient`` given, every ambient dimension is fixed to the given value
+    and lookups supply only the declared dimensions. With ``ambient=None`` the engine is
+    *unbound*: every dimension, ambient or not, is supplied per lookup.
 
     Engines are immutable and safe to share across threads. :meth:`bind` returns a new view.
     The engine deep-copies every list and mapping value when it is built, so later changes to
@@ -93,6 +94,16 @@ class Graticule:
         object.__setattr__(self, "_bound", bound)
         object.__setattr__(self, "_fixed", fixed)
         object.__setattr__(self, "_rules", rules)
+
+    @classmethod
+    def load(cls, source: YamlSource, *, ambient: Mapping[str, str] | None = None) -> Graticule:
+        """Read a YAML configuration file (a path or an open stream) and build an engine from it.
+
+        Each rule records the file and line it was written at. Raise :class:`SchemaError` listing
+        every problem, each with its line, if the file is invalid. Needs PyYAML (the
+        ``graticule[yaml]`` extra): without it, raise :class:`ImportError`.
+        """
+        return cls(load_schema(source), ambient=ambient)
 
     @classmethod
     def from_dict(cls, data: object, *, ambient: Mapping[str, str] | None = None) -> Graticule:

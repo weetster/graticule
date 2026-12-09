@@ -1,0 +1,32 @@
+dimensions:
+  env:        { values: [staging, production], ambient: true }
+  site:       { values: [onprem, cloud],       ambient: true }
+  connection: { values: [pooler, direct] }
+  component:  { values: [worker, manager, migrator] }
+
+keys:
+  db.user:
+    - when: {}
+      value: app_ro
+    - when: { component: manager }
+      value: app_rw
+    - when: { component: migrator, env: production }
+      value: app_owner
+    - when: { component: migrator, env: staging }
+      value: app_owner_staging
+
+  db.host:
+    - when: { site: onprem }
+      value: db01.corp
+    - when: { site: cloud }
+      value: db.cloud.internal
+    - when: { site: cloud, connection: pooler }
+      value: pgbouncer.cloud.internal
+
+  db.password:
+    - when: { component: worker }
+      value: { ref: "vault:secret/data/db/app_ro#password" }
+    - when: { component: manager }
+      value: { ref: "vault:secret/data/db/app_rw#password" }
+    - when: { component: migrator }
+      value: { ref: "vault:secret/data/db/owner#password" }

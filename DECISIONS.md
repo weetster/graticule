@@ -185,6 +185,53 @@ and bound dimensions. Calling `__init__` a second time on a built engine raises 
 an engine shared across threads can't be changed in place. `bind()` returns an instance of the
 engine's own class, so subclasses keep their type.
 
+## Loading files
+
+### D19. A missing PyYAML raises `ImportError`, not a `GraticuleError`
+
+*Decided in #5.*
+
+CLAUDE.md asks every error to derive from `GraticuleError`, but a missing optional dependency is a
+broken installation, not a bad configuration. Code that catches `GraticuleError` around loading to
+report a configuration mistake shouldn't treat a deployment fault as one. `ImportError` is what
+Python code conventionally raises for a missing optional dependency, and its message gives the
+install command (`pip install 'graticule[yaml]'`). For the same reason a missing or unreadable file
+raises the usual `OSError`. Invalid YAML is a configuration mistake, so it raises `SchemaError`
+with the line of the syntax error.
+
+### D20. A repeated key in a YAML mapping is an error
+
+*Decided in #5.*
+
+PyYAML keeps the last of two equal keys in a mapping and drops the first without a word. For
+Graticule that would be "last rule wins": a second `db.host:` block would silently replace the
+first, and a rule with two `value:` lines would pick the second. The loader reports every repeated
+key as a `SchemaError` problem at its line, together with any validation problems. Merge keys
+(`<<: *anchor`) are allowed, since overriding merged fields is what they are for.
+
+### D21. PyYAML is a test dependency, so the YAML tests always run
+
+*Decided in #5.*
+
+The issue asked for the YAML tests either to skip cleanly without PyYAML or to be required in CI.
+They are required: PyYAML is in the `test` dependency group, so `uv run pytest`, every tox
+environment and CI always run them, and a missing dependency can't make them pass by skipping.
+Working without PyYAML is still tested, by hiding the module: `import graticule` and `from_dict`
+run in a subprocess where `import yaml` fails, and `Graticule.load` is checked to raise the
+`ImportError` that names the extra. mypy uses the `types-pyyaml` stubs.
+
+### D22. Source lines come from a walk over PyYAML's node tree
+
+*Decided in #5.*
+
+The loader composes the YAML node tree with the safe loader, walks it to record the line of every
+location (spelled the way validation spells them, such as `keys.db.user[2].when.env`), and then
+builds plain data from the same tree. `parse_schema` takes a `locate` callback that turns a
+location into a `SourceLocation`, which it attaches to rules and problems. Validation itself stays
+format-agnostic, and a later loader (for TOML or JSON) only has to supply its own `locate`.
+Turned down: a custom constructor that returns mapping and string subclasses carrying their marks.
+Those subclasses would leak into rule values, against D1.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO

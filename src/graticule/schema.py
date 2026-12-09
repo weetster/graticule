@@ -7,26 +7,33 @@ single :class:`SchemaError` listing them all.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from graticule.errors import RefError, SchemaError, SchemaProblem
-from graticule.model import Dimension, Ref, Rule, Schema
+from graticule.model import Dimension, Ref, Rule, Schema, SourceLocation
 
-__all__ = ["check_schema", "parse_schema", "parse_value"]
+__all__ = ["Locator", "check_schema", "join_location", "parse_schema", "parse_value"]
 
 _TOP_LEVEL_FIELDS = frozenset({"dimensions", "keys"})
 _DIMENSION_FIELDS = frozenset({"values", "ambient"})
 _RULE_FIELDS = frozenset({"when", "value"})
 
 
-def parse_schema(data: object) -> Schema:
+#: Maps a location in the document, such as ``keys.db.user[2]``, to where it was written.
+Locator = Callable[[str], SourceLocation | None]
+
+
+def parse_schema(data: object, *, locate: Locator | None = None) -> Schema:
     """Validate a configuration document and return the immutable model.
 
     ``data`` is plain Python data of the form ``{"dimensions": ..., "keys": ...}``, as produced by
     a YAML or JSON parser. Raise :class:`SchemaError` listing every problem if it is invalid.
+
+    ``locate``, given by file loaders, maps a location such as ``keys.db.user[2]`` to the file
+    and line it came from. It sets each rule's ``source`` and each problem's ``source``.
     """
-    return _Validator().run(data)
+    return _Validator(locate).run(data)
 
 
 def check_schema(schema: Schema) -> None:
@@ -40,13 +47,13 @@ def check_schema(schema: Schema) -> None:
     problems: list[SchemaProblem] = []
     dimensions = schema.dimensions
     for name, dimension in dimensions.items():
-        location = _join("dimensions", name)
+        location = join_location("dimensions", name)
         if dimension.name != name:
             problems.append(SchemaProblem(location, f"is declared with name {dimension.name!r}"))
         if not dimension.values:
             problems.append(SchemaProblem(f"{location}.values", "must not be empty"))
     for key, rules in schema.keys.items():
-        location = _join("keys", key)
+        location = join_location("keys", key)
         if not rules:
             problems.append(SchemaProblem(location, "a key must have at least one rule"))
         seen: dict[frozenset[tuple[str, str]], str] = {}
@@ -55,7 +62,7 @@ def check_schema(schema: Schema) -> None:
             if rule.key != key:
                 problems.append(SchemaProblem(rule_location, f"rule is for key {rule.key!r}"))
             for name, value in rule.when.items():
-                condition_location = _join(f"{rule_location}.when", name)
+                condition_location = join_location(f"{rule_location}.when", name)
                 if name not in dimensions:
                     problems.append(
                         SchemaProblem(condition_location, f"unknown dimension {name!r}")
@@ -104,7 +111,8 @@ def parse_value(raw: object) -> Any:
 
 
 class _Validator:
-    def __init__(self) -> None:
+    def __init__(self, locate: Locator | None = None) -> None:
+        self.locate = locate
         self.problems: list[SchemaProblem] = []
         # Dimension names that were declared but are invalid, and whether the `dimensions`
         # section could be read at all. Used so that one bad declaration is reported once,
@@ -113,7 +121,10 @@ class _Validator:
         self.dimensions_readable = True
 
     def problem(self, location: str, message: str) -> None:
-        self.problems.append(SchemaProblem(location, message))
+        self.problems.append(SchemaProblem(location, message, self.source(location)))
+
+    def source(self, location: str) -> SourceLocation | None:
+        return self.locate(location) if self.locate is not None else None
 
     def run(self, data: object) -> Schema:
         dimensions: dict[str, Dimension] = {}
@@ -141,7 +152,9 @@ class _Validator:
         for name in data:
             if name not in allowed:
                 expected = ", ".join(sorted(allowed))
-                self.problem(_join(location, name), f"unknown field (expected one of: {expected})")
+                self.problem(
+                    join_location(location, name), f"unknown field (expected one of: {expected})"
+                )
 
     # -- dimensions --------------------------------------------------------------------------
 
@@ -152,7 +165,7 @@ class _Validator:
             self.dimensions_readable = False
             return result
         for name, spec in raw.items():
-            location = _join("dimensions", name)
+            location = join_location("dimensions", name)
             if not isinstance(name, str) or not name:
                 self.problem(location, "dimension name must be a non-empty string")
                 self.broken_dimensions.add(name)
@@ -209,7 +222,7 @@ class _Validator:
             self.problem("keys", f"must be a mapping, not {_type_name(raw)}")
             return result
         for key, rules in raw.items():
-            location = _join("keys", key)
+            location = join_location("keys", key)
             if not isinstance(key, str) or not key:
                 self.problem(location, "key name must be a non-empty string")
                 continue
@@ -253,7 +266,9 @@ class _Validator:
                 else:
                     seen[identity] = rule_location
             if when is not None and value is not _INVALID:
-                rules.append(Rule(key=key, when=when, value=value))
+                rules.append(
+                    Rule(key=key, when=when, value=value, source=self.source(rule_location))
+                )
         return tuple(rules)
 
     def when(
@@ -270,7 +285,7 @@ class _Validator:
         result: dict[str, str] = {}
         ok = True
         for name, value in raw.items():
-            condition_location = _join(location, name)
+            condition_location = join_location(location, name)
             if not self.dimensions_readable or name in self.broken_dimensions:
                 ok = False  # already reported where the dimension is declared
             elif not isinstance(name, str) or name not in dimensions:
@@ -319,7 +334,8 @@ def _is_list(value: object) -> bool:
 _BARE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
 
 
-def _join(location: str, name: object) -> str:
+def join_location(location: str, name: object) -> str:
+    """Append a mapping key to a location, as validation problems write it."""
     if isinstance(name, str) and _BARE_NAME.fullmatch(name):
         return f"{location}.{name}" if location else name
     return f"{location}[{name!r}]"

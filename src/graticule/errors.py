@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from graticule.model import Rule
+    from graticule.model import Rule, SourceLocation
 
 __all__ = [
     "AmbientOverrideError",
@@ -39,14 +39,19 @@ class SchemaProblem:
     """One problem found while validating a configuration document.
 
     ``location`` is a readable path into the document, such as ``keys.db.user[2].when.env``.
-    An empty location refers to the document itself.
+    An empty location refers to the document itself. ``source`` is the file and line, when the
+    document was read from a file.
     """
 
     location: str
     message: str
+    source: SourceLocation | None = None
 
     def __str__(self) -> str:
-        return f"{self.location}: {self.message}" if self.location else self.message
+        parts = [str(self.source)] if self.source is not None else []
+        if self.location:
+            parts.append(self.location)
+        return ": ".join([*parts, self.message])
 
 
 class SchemaError(GraticuleError):

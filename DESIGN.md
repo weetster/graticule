@@ -2,7 +2,7 @@
 
 > Configuration resolved by coordinates.
 
-Status: draft · Last updated: 2026-12-03
+Status: draft · Last updated: 2026-12-08
 
 ## 1. Problem
 
@@ -135,6 +135,24 @@ Further details:
 - A problem is reported once. A `when` that mentions a dimension whose declaration is itself invalid
   is not reported again.
 
+### Reading YAML files
+
+`Graticule.load(source, ambient=...)` reads a YAML file, given as a path or an open stream, and then
+validates it exactly as `from_dict` does. It needs PyYAML, which is the optional `graticule[yaml]`
+extra. PyYAML is imported only when a file is loaded, so `import graticule` works without it; if it
+is missing, `load` raises `ImportError` with the install command (see DECISIONS.md D19).
+
+- Only PyYAML's safe loader is used. Tags that build Python objects are rejected.
+- Every rule records where it was written (`graticule.yaml:23`, the line of its `- when:`), as
+  `rule.source`, for `explain()` and error messages. The path is kept as it was given.
+- Every validation problem also carries the file and line (`problem.source`), and problems are
+  listed in line order. A problem with no line of its own, such as a missing field, is placed at
+  the mapping that lacks it.
+- A key repeated within one YAML mapping is an error. PyYAML would otherwise keep the last one
+  silently, which is "last rule wins" (DECISIONS.md D20). Merge keys (`<<: *anchor`) are allowed.
+- Invalid YAML, or a file holding more than one document, raises `SchemaError` with the line of
+  the syntax error. A missing file raises the usual `OSError`.
+
 Values are opaque: strings, numbers, booleans, null, lists, and mappings are returned as written. A
 mapping whose only key is `ref` is a reference. Its value must be a string of the form `scheme:path`,
 where the scheme follows URI scheme syntax (a letter, then letters, digits, `+`, `-`, or `.`) and the
@@ -226,6 +244,10 @@ Graticule does not decide where ambient values come from. A small helper maps en
 ```python
 ambient = graticule.ambient_from_env({"env": "APP_ENV", "site": "APP_SITE"})
 ```
+
+It returns a plain mapping for `ambient=`. If any of the variables is unset or empty, it raises
+`IncompleteQueryError` naming all of them. Values are checked against the schema when the engine is
+built. Pass `environ=` to read from a mapping other than `os.environ`, for example in tests.
 
 ### Binding
 
@@ -359,9 +381,9 @@ print(g.explain("db.host", component="worker", connection="pooler"))
 db.host @ {env: production, site: cloud, connection: pooler, component: worker}
   = "pgbouncer.cloud.internal"
 
-  WON      {site: cloud, connection: pooler}      graticule.yaml:24
-  BEATEN   {site: cloud}                          graticule.yaml:22   (less specific than winner)
-  NO MATCH {site: onprem}                         graticule.yaml:20   (site is cloud)
+  WON      {site: cloud, connection: pooler}      graticule.yaml:23
+  BEATEN   {site: cloud}                          graticule.yaml:21   (less specific than winner)
+  NO MATCH {site: onprem}                         graticule.yaml:19   (site is cloud)
 ```
 
 `explain()` returns a structured object (winner, beaten rules, non-matching rules with the excluding
@@ -395,7 +417,8 @@ class Graticule:
 
 Errors all derive from `GraticuleError`:
 
-- `SchemaError` (load-time validation; holds a list of problems)
+- `SchemaError` (load-time validation; holds a list of problems, each with a location and, for a
+  file, its line)
 - `RefError` (a malformed reference; also a `ValueError`. Inside a document it is reported as a
   `SchemaError` problem)
 - `UndefinedError`, `AmbiguityError` (resolution; both carry `key` and the full `cell`, and

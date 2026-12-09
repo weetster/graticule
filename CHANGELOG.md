@@ -27,3 +27,9 @@ All notable changes to this project are documented here. The format is based on
   (with a suggestion for a rule that would settle it), and `RebindError` when a bound view is
   asked to change a dimension it already fixed.
 - `DECISIONS.md`, a log of design decisions and the reasons for them.
+- `Graticule.load()`, which reads a YAML file or stream (with the `graticule[yaml]` extra) using
+  PyYAML's safe loader. Each rule records the file and line it came from, and every validation
+  problem names its line. A key repeated within a YAML mapping is reported as an error instead
+  of the last one silently winning.
+- `graticule.ambient_from_env()`, which reads ambient dimension values from environment
+  variables and names every one that is unset.
