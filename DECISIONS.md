@@ -337,6 +337,35 @@ part of the loaded document. They stay alive because PyYAML's constructor keeps 
 builds until loading ends, so no id is reused while the table is filled. Validation only asks
 about containers in the document, which the caller holds.
 
+## References and resolvers
+
+### D25. Resolvers are registered explicitly; there is no discovery
+
+*Decided while scoping #6.*
+
+DESIGN.md §8 had planned opt-in discovery of resolvers through a `graticule.resolvers` entry-point
+group (`discover_resolvers=True`). It was dropped before it was built, and it is not planned for
+later.
+
+- **Resolvers need configuration that an entry point can't pass.** A resolver is usually built
+  around a client (`HvacResolver(client)`) and chooses its auth from the query. An entry point can
+  only name a zero-argument factory, so a discovered resolver would have to configure itself from
+  environment variables. That is the kind of hidden default the design avoids everywhere else.
+- **It would make `check()` need credentials.** Discovery would build every installed resolver
+  at load time, so a factory that connects in its constructor would fail in CI, where `check()` is
+  meant to run with no credentials. Graticule can't enforce a rule that factories do no I/O.
+- **`check()` would depend on the environment.** Which schemes are known would depend on the
+  packages installed, not on the configuration and the code, so CI and production could disagree.
+- **Installing a package could break startup.** An unrelated package claiming the same scheme would
+  make every engine that opted in fail with a duplicate-scheme error, and an explicit resolver
+  couldn't override a discovered one.
+- **It saves one import.** `resolvers=[HvacResolver.from_env()]` gives the same zero-configuration
+  setup, and it can be type-checked, found with grep, and debugged.
+
+Turned down as well: lazy discovery keyed by the scheme the reference names, in the way SQLAlchemy
+finds dialects. It avoids building unused resolvers, but the reference path has nowhere to carry
+configuration, so the first objection still applies.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO
