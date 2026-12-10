@@ -385,7 +385,7 @@ def test_duplicate_inside_a_merge_source_is_reported(tmp_path: Path) -> None:
     ]
 
 
-def test_merged_rule_loads(tmp_path: Path) -> None:
+def test_aliased_rules_load_with_the_anchor_line(tmp_path: Path) -> None:
     path = write(
         tmp_path,
         """
