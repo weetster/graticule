@@ -341,16 +341,17 @@ class Resolver(Protocol):
 
 ### Registration
 
-Explicit registration is the primary mechanism:
+Resolvers are registered explicitly, and only explicitly:
 
 ```python
 g = Graticule.load("graticule.yaml", ambient=..., resolvers=[HvacResolver(client)])
 ```
 
-Third-party packages (e.g. `graticule-hvac`, `graticule-aws-secrets`) may also advertise resolvers via
-the `graticule.resolvers` entry-point group. Discovery is opt-in (`discover_resolvers=True`) so that
-installing a package never silently changes behavior. Two resolvers claiming the same scheme is an
-error.
+Two resolvers claiming the same scheme is an error. Graticule does not discover resolvers from
+installed packages (no entry points): which resolver handles a scheme, and how it authenticates, is
+always visible in the code that builds the engine. Third-party packages (e.g. `graticule-hvac`,
+`graticule-aws-secrets`) export resolver classes for users to import; a `from_env()` constructor is
+the suggested convention for a resolver that configures itself from the environment.
 
 ### Redaction
 
@@ -405,9 +406,9 @@ maximal rule. It never dereferences references. A CLI form is
 ```python
 class Graticule:
     @classmethod
-    def load(cls, source, *, ambient=None, resolvers=(), discover_resolvers=False) -> "Graticule": ...
+    def load(cls, source, *, ambient=None, resolvers=()) -> "Graticule": ...
     @classmethod
-    def from_dict(cls, data, *, ambient=None, resolvers=(), discover_resolvers=False) -> "Graticule": ...
+    def from_dict(cls, data, *, ambient=None, resolvers=()) -> "Graticule": ...
 
     def resolve(self, key: str, /, **declared) -> Any: ...
     def bind(self, /, **declared) -> "Graticule": ...
