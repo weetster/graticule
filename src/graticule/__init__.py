@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from graticule.ambient import ambient_from_env
 from graticule.engine import Graticule
 from graticule.errors import (
     AmbientOverrideError,
@@ -47,5 +48,6 @@ __all__ = [
     "UnknownKeyError",
     "UnknownSchemeError",
     "__version__",
+    "ambient_from_env",
     "parse_schema",
 ]

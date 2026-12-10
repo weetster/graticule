@@ -185,6 +185,158 @@ and bound dimensions. Calling `__init__` a second time on a built engine raises 
 an engine shared across threads can't be changed in place. `bind()` returns an instance of the
 engine's own class, so subclasses keep their type.
 
+## Loading files
+
+### D19. A missing PyYAML raises `ImportError`, not a `GraticuleError`
+
+*Decided in #5.*
+
+CLAUDE.md asks every error to derive from `GraticuleError`, but a missing optional dependency is a
+broken installation, not a bad configuration. Code that catches `GraticuleError` around loading to
+report a configuration mistake shouldn't treat a deployment fault as one. `ImportError` is what
+Python code conventionally raises for a missing optional dependency, and its message gives the
+install command (`pip install 'graticule[yaml]'`). For the same reason a missing or unreadable file
+raises the usual `OSError`. Invalid YAML is a configuration mistake, so it raises `SchemaError`
+with the line of the syntax error.
+
+### D20. A repeated key in a YAML mapping is an error
+
+*Decided in #5.*
+
+PyYAML keeps the last of two equal keys in a mapping and drops the first without a word. For
+Graticule that would be "last rule wins": a second `db.host:` block would silently replace the
+first, and a rule with two `value:` lines would pick the second. The loader reports every repeated
+key as a `SchemaError` problem at its line, together with any validation problems. Merge keys
+(`<<: *anchor`) are allowed, since overriding merged fields is what they are for.
+
+### D21. PyYAML is a test dependency, so the YAML tests always run
+
+*Decided in #5.*
+
+The issue asked for the YAML tests either to skip cleanly without PyYAML or to be required in CI.
+They are required: PyYAML is in the `test` dependency group, so `uv run pytest`, every tox
+environment and CI always run them, and a missing dependency can't make them pass by skipping.
+Working without PyYAML is still tested, by hiding the module: `import graticule` and `from_dict`
+run in a subprocess where `import yaml` fails, and `Graticule.load` is checked to raise the
+`ImportError` that names the extra. mypy uses the `types-pyyaml` stubs.
+
+### D22. Source lines come from a walk over PyYAML's node tree
+
+*Decided in #5. Superseded by D23.*
+
+The loader composes the YAML node tree with the safe loader, walks it to record the line of every
+location (spelled the way validation spells them, such as `keys.db.user[2].when.env`), and then
+builds plain data from the same tree. `parse_schema` takes a `locate` callback that turns a
+location into a `SourceLocation`, which it attaches to rules and problems. Validation itself stays
+format-agnostic, and a later loader (for TOML or JSON) only has to supply its own `locate`.
+Turned down: a custom constructor that returns mapping and string subclasses carrying their marks.
+Those subclasses would leak into rule values, against D1.
+
+### D23. Source lines come from a side table filled by PyYAML's own constructors
+
+*Decided in the review of #5 (PR #14). Supersedes D22. Merge keys and the reason `id()` keys are
+safe are revised by D24.*
+
+The review of PR #14 found that D22's separate walk over the node tree, matched to problems by
+location strings, caused several bugs:
+
+- **Exponential cost.** The walk expanded every alias, so a small "billion laughs" file
+  effectively hung. `yaml.safe_load` builds the same file in milliseconds.
+- **Quadratic cost.** Each lookup scanned every recorded location.
+- **Wrong lines for dotted names.** Prefix matching on strings confused sibling keys such as `db`
+  and `db.host`.
+- **Repeated reports.** A repeated key inside an anchored mapping was reported once per alias.
+- **Different data.** An unquoted `=` key loaded differently from `yaml.safe_load`.
+- **Escaping errors.** Invalid bytes escaped as PyYAML's `ReaderError`, because the loader was
+  created outside the error handling.
+
+Options considered:
+
+- **A. Patch the walk.** Memoise it per node, and index locations as a tree instead of strings.
+  This fixes the bugs but keeps a second traversal that has to mirror PyYAML's construction:
+  merge keys, `=` keys and aliases.
+- **B. ruamel.yaml's round-trip loader.** It records positions (`.lc.line`, `.lc.key()`) and
+  rejects duplicate keys by default, with no custom loader code. Turned down: it is a much heavier
+  dependency with a history of API churn. Its `CommentedMap` and `CommentedSeq` types would leak
+  into rule values unless converted back to plain data (D1).
+- **C. A `SafeLoader` subclass whose map and seq constructors record lines.** *Chosen.* PyYAML
+  builds the document itself, so the data is exactly what `yaml.safe_load` returns, and each
+  mapping and list is built once however many aliases point at it. The constructors record
+  `id(container) -> line` and `(id(container), key or index) -> line` in a side table. Lookup is
+  one dict access.
+
+`parse_schema`'s `locate` hook now takes the container and the key in question, not a location
+string: `locate(container)` or `locate(container, key)`. The validator already holds both when it
+reports a problem.
+
+Registering constructors with `add_constructor` on a subclass is PyYAML's documented extension
+point, and `construct_mapping` and `construct_sequence` are used as its documentation shows. One
+detail is borrowed from PyYAML's internals: the constructors yield the empty container before
+filling it, as `SafeConstructor` does, so recursive aliases still work. A test checks that the
+loaded data equals `yaml.safe_load`'s output, to catch a PyYAML change that breaks this. Keying by
+`id()` is safe because the loaded document stays alive while it is validated.
+
+Consequences, also in DESIGN.md §4:
+
+- **Aliased rules.** A rule reached through an alias (`- *rule`) reports the line where it is
+  defined, since it is the same object.
+- **Repeated keys.** Each one is reported once, at its own line and under the first path that
+  reaches its mapping.
+- **Merge keys.** Several sources merged into one mapping (`<<: [*a, *b]`) that set the same
+  field are decided by PyYAML's merge order, not reported. A mapping's own keys still override
+  merged ones, which is the point of merging. Rejecting conflicting merges would mean
+  reimplementing PyYAML's merge handling, so merges are left as YAML defines them. Authors who
+  want no precedence at all should not merge rules.
+- **Bad bytes.** A character not allowed in YAML gives a `SchemaError` without a line, because
+  PyYAML reports only a character position.
+
+### D24. YAML merge keys are rejected, and YAML-level checks run while composing
+
+*Decided in the second review of #5 (PR #14). Revises D20 and D23 on merge keys.*
+
+D20 and D23 allowed merge keys (`<<: *anchor`), leaving fields set by several merged mappings to
+"PyYAML's merge order". The second review showed there is no such order to rely on. PyYAML 6.0.4
+removes repeated merged keys by the identity of the key strings, so whether two merged mappings
+share a key object, which depends on CPython's string caching, decides which value wins. In the
+review's example, two fields merged from the same two mappings had opposite winners. That is "last
+rule wins" picked by accident, against DESIGN.md §2 and §5. Merges were also behind every bug in
+both reviews:
+
+- **A false repeat.** Merging a mapping that itself merges changed the inner mapping before it
+  was checked, so a valid file reported a repeated key.
+- **Missed repeats.** A repeated key inside a mapping used only through `<<` was never checked.
+
+Options considered:
+
+- **A. Keep merges and report a field set by more than one merged mapping**, unless the mapping
+  sets it itself. This fixes the accident, but Graticule would still depend on YAML's merge
+  semantics, which YAML 1.2 dropped. Other file formats would have no equivalent.
+- **B. Reject merge keys.** *Chosen.* Sharing fields between rules should be a feature of
+  Graticule, defined the same way for every file format, not a quirk of one parser. It is listed
+  as a future extension in DESIGN.md §11. Anchors and aliases without `<<` are unaffected: an
+  alias is the same value, not a combination.
+
+How the loader changed:
+
+- **Checks while composing.** Repeated keys and merge keys are found in `compose_mapping_node`,
+  once per mapping, before PyYAML merges or builds anything. Equal keys are compared as read
+  (`1` and `0x1` repeat; so do `1` and `true`, which are equal in Python).
+- **Paths from parent links.** `compose_node` records each node's parent where it is defined, so
+  every reported location is a real path, even for a mapping the final document drops.
+  Previously such a location came out as `?`.
+- **Lines inside `!!omap` and `!!pairs`.** These lists record lines too.
+- **Deep nesting.** Nesting too deep to read raises `SchemaError`, not `RecursionError`.
+- **Typing.** The loader class lives in the private module `graticule._yamlloader`, which
+  subclasses `yaml.SafeLoader` directly and is imported only when a file is loaded. mypy now
+  checks it against the PyYAML stubs. Two overrides carry `type: ignore`, because the stubs
+  declare `compose_node`'s `index` and `compose_mapping_node`'s `anchor` with the wrong types.
+
+Correction to D23: keying the side table by `id()` is safe for a different reason than D23 gave.
+Containers that PyYAML builds and then drops, such as the value of an overridden key, are not
+part of the loaded document. They stay alive because PyYAML's constructor keeps every object it
+builds until loading ends, so no id is reused while the table is filled. Validation only asks
+about containers in the document, which the caller holds.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO
