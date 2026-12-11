@@ -366,6 +366,77 @@ Turned down as well: lazy discovery keyed by the scheme the reference names, in 
 finds dialects. It avoids building unused resolvers, but the reference path has nowhere to carry
 configuration, so the first objection still applies.
 
+### D26. `sensitive` and `validate` are optional members, read only if present
+
+*Decided in #6.*
+
+DESIGN.md §8 lists `sensitive` (default `True`) and `validate` as part of the `Resolver` protocol,
+but a `typing.Protocol` has no optional members: a class that left either out would fail to type
+check. The exported `Resolver` declares only `scheme` (as a read-only property, so a plain class
+attribute satisfies it) and `resolve`, and the engine reads the other two with `getattr`.
+Turned down: an abstract base class to inherit from, which would make every third-party resolver
+depend on Graticule at runtime for no gain in checking.
+
+Resolvers are checked when the engine is built, so a mistake surfaces at startup rather than on the
+first lookup of a reference. An object without a valid `scheme` string or a callable `resolve`,
+with a `sensitive` that is not a bool, or with a `validate` that is not callable raises `TypeError`,
+like any other argument of the wrong kind (`Dimension` does the same). One `TypeError` lists every
+such object, and any duplicated scheme among the rest, rather than stopping at the first. An
+invalid scheme string is reported in the same error, not as a separate `ValueError`, so that one
+error covers the whole `resolvers` argument. A truthy non-bool `sensitive` such as `"no"` is
+refused rather than coerced, because a wrong guess would either leak a secret or hide a plain
+value.
+
+Each attribute is read exactly once, at registration, and the engine keeps the result. The review
+of PR #16 found that reading `sensitive` again on every lookup let code turn masking off on a
+registered resolver (`resolver.sensitive = False`) after the check had passed, and made the
+engine's behavior depend on mutable state outside it. `resolvers=None` is accepted as "no
+resolvers"; unlike `ambient=None` it has no second meaning.
+
+### D27. Duplicate schemes raise a new `DuplicateSchemeError`
+
+*Decided in #6.*
+
+The design said two resolvers for one scheme is an error but named none. None of the §10 errors
+fits: `ResolverError` and `UnknownSchemeError` are about one lookup and carry its key and cell.
+`DuplicateSchemeError` is a `GraticuleError` and, like `RefError`, also a `ValueError`, since it is
+raised for a bad argument. It names every duplicated scheme at once, not just the first, in keeping
+with reporting every problem together. Registering the same resolver object twice is a duplicate
+too: it is almost certainly a mistake, and refusing it is simpler than defining when two entries
+are "the same".
+
+Schemes match exactly, without case folding. URI schemes are case-insensitive in RFC 3986, but
+folding would be a silent normalization; `Vault:` versus `vault` is reported as an unknown scheme.
+
+### D28. Resolver failures hide the original message; `Secret` masks results
+
+*Decided in #6.*
+
+`ResolverError` is chained to the resolver's exception (`raise ... from exc`) and carries the key,
+the cell, the rule, the reference and `cause_type`, the exception's type name. Its own message names the original exception's type but not
+its message, because a resolver's message may quote the data it fetched (a JSON decode error, a
+`KeyError` on a field). The details are still one `__cause__` away in a traceback, which is the
+resolver's output rather than Graticule's. Only `Exception` is wrapped: `KeyboardInterrupt` and
+`SystemExit` pass through unchanged.
+
+`Secret` masks `repr`, `str` and formatting as `**********`, so a secret logged by accident,
+printed in a container, or shown in a traceback's captured locals stays hidden. It compares and
+hashes by value so results can be checked in tests and used as keys. A resolver that already
+returns a `Secret` is not wrapped again, and a non-sensitive resolver may return one. Resolver
+results are not copied (unlike rule values, D1): the resolver owns them and may cache them, so a
+caching resolver should hand out copies of mutable results.
+
+A `Secret` is true when its value is, so `if not password:` catches an empty secret. This reveals
+only whether the value is empty, which code can learn anyway; an always-true `Secret` would turn a
+missing password into a silent pass. Equality is not constant-time: `Secret` is a container for
+any value, not a tool for comparing credentials.
+
+Graticule never shows a resolver's `repr`, which may hold a token or a cache of fetched values:
+messages name resolvers by class, and the frame that calls a resolver holds only a registration
+whose `repr` is masked. Traceback tools that capture locals (Sentry, rich) would otherwise print
+it. The resolver's own frames and `repr` are outside Graticule's control, so DESIGN.md §8 asks
+resolver authors not to show fetched data in a `repr`.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO

@@ -139,6 +139,7 @@ class TestErrors:
             graticule.UnknownKeyError,
             graticule.ResolverError,
             graticule.UnknownSchemeError,
+            graticule.DuplicateSchemeError,
             graticule.RefError,
         ],
     )

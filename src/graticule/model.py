@@ -13,7 +13,7 @@ from graticule.errors import RefError
 __all__ = ["Dimension", "Ref", "Rule", "Schema", "SourceLocation"]
 
 # RFC 3986 scheme syntax: a letter, then letters, digits, "+", "-" or ".".
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +28,7 @@ class Ref:
     path: str
 
     def __post_init__(self) -> None:
-        if not _SCHEME.fullmatch(self.scheme):
+        if not SCHEME_PATTERN.fullmatch(self.scheme):
             raise RefError(f"invalid ref scheme {self.scheme!r}")
         if not self.path:
             raise RefError("ref path must not be empty")
@@ -37,7 +37,7 @@ class Ref:
     def parse(cls, text: str) -> Ref:
         """Parse ``"scheme:path"``. Raise :class:`RefError` if the text is not of that form."""
         scheme, sep, path = text.partition(":")
-        if not sep or not _SCHEME.fullmatch(scheme):
+        if not sep or not SCHEME_PATTERN.fullmatch(scheme):
             raise RefError(f"ref {text!r} has no 'scheme:' prefix")
         if not path:
             raise RefError(f"ref {text!r} has an empty path")

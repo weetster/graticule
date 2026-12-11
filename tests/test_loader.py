@@ -22,9 +22,11 @@ from graticule import (
     SchemaError,
     SchemaProblem,
     SourceLocation,
+    UnknownSchemeError,
     parse_schema,
 )
 from graticule.loader import load_schema
+from graticule.resolvers import Query
 
 FIXTURE = Path(__file__).parent / "fixtures" / "design_example.yaml"
 
@@ -85,6 +87,16 @@ def problems(source: Any) -> list[tuple[int | None, str, str]]:
     ]
 
 
+class EchoResolver:
+    """Resolves a vault ref to its own text and the cell, so outcomes can be compared."""
+
+    scheme = "vault"
+    sensitive = False
+
+    def resolve(self, ref: Ref, query: Query) -> object:
+        return (str(ref), dict(query))
+
+
 def outcome(engine: Graticule, key: str, cell: dict[str, str]) -> object:
     try:
         return engine.resolve(key, **cell)
@@ -98,8 +110,8 @@ def outcome(engine: Graticule, key: str, cell: dict[str, str]) -> object:
 def test_design_example_matches_from_dict() -> None:
     assert load_schema(FIXTURE) == parse_schema(DESIGN_EXAMPLE)
 
-    loaded = Graticule.load(FIXTURE)
-    built = Graticule.from_dict(DESIGN_EXAMPLE)
+    loaded = Graticule.load(FIXTURE, resolvers=[EchoResolver()])
+    built = Graticule.from_dict(DESIGN_EXAMPLE, resolvers=[EchoResolver()])
     assert loaded.dimensions == built.dimensions
     assert loaded.keys == built.keys
     names = list(built.dimensions)
@@ -114,9 +126,10 @@ def test_design_example_with_ambient_values() -> None:
     assert g.resolve("db.host", component="worker", connection="pooler") == (
         "pgbouncer.cloud.internal"
     )
-    assert g.resolve("db.password", component="manager", connection="direct") == Ref(
-        "vault", "secret/data/db/app_rw#password"
-    )
+    with pytest.raises(UnknownSchemeError) as excinfo:
+        g.resolve("db.password", component="manager", connection="direct")
+    assert excinfo.value.ref == Ref("vault", "secret/data/db/app_rw#password")
+    assert excinfo.value.rule.source == SourceLocation(str(FIXTURE), 29)
 
 
 def test_rule_sources_are_the_lines_of_the_fixture() -> None:

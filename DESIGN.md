@@ -323,21 +323,36 @@ from typing import Any, Protocol
 
 class Resolver(Protocol):
     scheme: str            # e.g. "vault"
-    sensitive: bool        # default True: results are wrapped in Secret
+    sensitive: bool        # optional, default True: results are wrapped in Secret
 
     def resolve(self, ref: Ref, query: Query) -> Any: ...
     def validate(self, ref: Ref) -> None: ...   # optional; static, no I/O; raise to reject
 ```
 
+`sensitive` and `validate` are optional, which a `Protocol` cannot express, so the exported
+`Resolver` type declares only `scheme` and `resolve`, and the engine reads the other two only if
+they are present. All of a resolver's attributes are read once, when the engine is built, so
+changing `sensitive` afterwards has no effect.
+
 - **`Ref`** holds the scheme and the rest of the string (`vault:secret/data/db/app_rw#password` →
   scheme `vault`, path `secret/data/db/app_rw#password`). How the path is interpreted is entirely up to
   the resolver.
 - **The query is passed to the resolver.** A resolver can choose a vault role or auth method from
-  `component` and `env`, so a worker authenticates as a worker.
+  `component` and `env`, so a worker authenticates as a worker. The query is the full cell (ambient,
+  bound and declared coordinates, in schema order) as a read-only mapping.
+- **Schemes match exactly.** A reference's scheme is compared with each resolver's `scheme` as
+  written, without case folding.
+- **Only references are dereferenced.** Any other value, including one wrapped in `literal`, is
+  returned without touching a resolver, so a configuration with no references needs no resolvers.
+  A resolver is called on every lookup that selects a reference.
 - **Caching, TTLs, leases, and rotation belong to the resolver.** Graticule may ship an optional
-  `cached(resolver, ttl=...)` wrapper, but the core does not cache.
-- **Errors** from a resolver are wrapped in `ResolverError`, which carries the key, the rule, and the
-  reference (never the value).
+  `cached(resolver, ttl=...)` wrapper, but the core does not cache. Results are returned without
+  copying, so a caching resolver should hand out copies of mutable results.
+- **Errors** from a resolver (any `Exception`) are wrapped in `ResolverError`, chained to the
+  original, which carries the key, the cell, the rule, and the reference (never the value). Its
+  message names the original exception's type but not its message, which may quote fetched data.
+  A selected reference whose scheme has no resolver raises `UnknownSchemeError` at lookup, naming
+  the registered schemes; `check()` reports the same thing statically.
 
 ### Registration
 
@@ -347,7 +362,12 @@ Resolvers are registered explicitly, and only explicitly:
 g = Graticule.load("graticule.yaml", ambient=..., resolvers=[HvacResolver(client)])
 ```
 
-Two resolvers claiming the same scheme is an error. Graticule does not discover resolvers from
+`load`, `from_dict` and `Graticule(schema, ...)` all take `resolvers=`, and views made by `bind()`
+share their parent's; `resolvers=None` means none. Two resolvers claiming the same scheme raise
+`DuplicateSchemeError` when the engine is built, naming every such scheme. An object that is not a
+resolver (no valid `scheme` string, no callable `resolve`, a non-bool `sensitive`, a non-callable
+`validate`) raises `TypeError`, which lists every such object, and any duplicated scheme, at once.
+Pickling an engine pickles its resolvers too. Graticule does not discover resolvers from
 installed packages (no entry points): which resolver handles a scheme, and how it authenticates, is
 always visible in the code that builds the engine. Third-party packages (e.g. `graticule-hvac`,
 `graticule-aws-secrets`) export resolver classes for users to import; a `from_env()` constructor is
@@ -355,9 +375,16 @@ the suggested convention for a resolver that configures itself from the environm
 
 ### Redaction
 
-Values from sensitive resolvers are returned wrapped in `Secret`, whose `repr`/`str` are masked;
-`secret.reveal()` returns the underlying value. `explain()` and `check()` show references, never
-resolved values.
+Values from sensitive resolvers are returned wrapped in `Secret`, whose `repr`/`str` (and
+formatting) are masked as `**********`; `secret.reveal()` returns the underlying value. A resolver
+that already returns a `Secret` is not wrapped twice. Secrets compare and hash by value (not in
+constant time), are true when their value is, and are immutable; pickling one stores the value in
+the clear. `explain()` and `check()` show references, never resolved values.
+
+No message Graticule produces contains a resolved value, and none shows a resolver's `repr`, which
+may hold credentials: resolvers are named by class. Graticule's own frames hold no resolved value
+when an error is raised, so a traceback that captures locals shows none. A resolver's own frames
+and `repr` are its responsibility: a `repr` must not show fetched data.
 
 ### Example resolver (user code, not part of graticule)
 
@@ -405,6 +432,7 @@ maximal rule. It never dereferences references. A CLI form is
 
 ```python
 class Graticule:
+    def __init__(self, schema, *, ambient=None, resolvers=()): ...
     @classmethod
     def load(cls, source, *, ambient=None, resolvers=()) -> "Graticule": ...
     @classmethod
@@ -436,7 +464,8 @@ Errors all derive from `GraticuleError`:
 - `IncompleteQueryError`, `UnknownDimensionError`, `AmbientOverrideError`, `RebindError` (bad queries,
   bindings, or ambient values)
 - `UnknownKeyError`
-- `ResolverError`, `UnknownSchemeError` (dereferencing)
+- `ResolverError`, `UnknownSchemeError` (dereferencing; both carry `key`, `cell`, `rule` and `ref`)
+- `DuplicateSchemeError` (two resolvers for one scheme; also a `ValueError`)
 
 Engines are immutable after load and safe to share across threads. Values are held as written,
 so the engine copies them at load and `resolve()` returns a deep copy of any mutable value (§4)

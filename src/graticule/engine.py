@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, NoReturn
 
@@ -12,13 +12,16 @@ from graticule.errors import (
     AmbiguityError,
     IncompleteQueryError,
     RebindError,
+    ResolverError,
     UndefinedError,
     UnknownDimensionError,
     UnknownKeyError,
+    UnknownSchemeError,
     format_assignment,
 )
 from graticule.loader import YamlSource, load_schema
 from graticule.model import Dimension, Ref, Rule, Schema
+from graticule.resolvers import Registered, Resolver, Secret, registry
 from graticule.schema import check_schema, parse_schema
 
 __all__ = ["Graticule"]
@@ -33,7 +36,8 @@ class Graticule:
     Construct one with :meth:`load` or :meth:`from_dict`, or from an already validated
     :class:`Schema`. With ``ambient`` given, every ambient dimension is fixed to the given value
     and lookups supply only the declared dimensions. With ``ambient=None`` the engine is
-    *unbound*: every dimension, ambient or not, is supplied per lookup.
+    *unbound*: every dimension, ambient or not, is supplied per lookup. ``resolvers`` registers
+    the resolvers that :meth:`resolve` uses to dereference references, one per scheme.
 
     Engines are immutable and safe to share across threads. :meth:`bind` returns a new view.
     The engine deep-copies every list and mapping value when it is built, so later changes to
@@ -41,7 +45,7 @@ class Graticule:
     itself; pickling rebuilds it.
     """
 
-    __slots__ = ("_ambient", "_bound", "_fixed", "_rules", "_schema")
+    __slots__ = ("_ambient", "_bound", "_fixed", "_resolvers", "_rules", "_schema")
 
     _schema: Schema
     # Ambient dimension names that lookups may not set (empty for an unbound engine).
@@ -51,10 +55,24 @@ class Graticule:
     _fixed: Mapping[str, str]
     # Each key's rules with their `when` as a set of pairs, for the domination check.
     _rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]]
+    # The registered resolvers and their sensitivity, by scheme, in registration order.
+    _resolvers: Mapping[str, Registered]
 
-    def __init__(self, schema: Schema, *, ambient: Mapping[str, str] | None = None) -> None:
-        """Build an engine from a schema. Raise :class:`SchemaError` if it is inconsistent."""
+    def __init__(
+        self,
+        schema: Schema,
+        *,
+        ambient: Mapping[str, str] | None = None,
+        resolvers: Iterable[Resolver] | None = (),
+    ) -> None:
+        """Build an engine from a schema. Raise :class:`SchemaError` if it is inconsistent.
+
+        ``resolvers=None`` is the same as no resolvers. Raise :class:`TypeError` listing every
+        item of ``resolvers`` that is not a resolver, and :class:`DuplicateSchemeError` if two of
+        them claim the same scheme.
+        """
         check_schema(schema)
+        by_scheme = registry(resolvers)
         # Own the values: deep-copy them so the caller's objects can't change the engine.
         schema = Schema(
             schema.dimensions,
@@ -76,7 +94,14 @@ class Graticule:
                 for key, key_rules in schema.keys.items()
             }
         )
-        self._init(schema, ambient_names, MappingProxyType({}), MappingProxyType(fixed), rules)
+        self._init(
+            schema,
+            ambient_names,
+            MappingProxyType({}),
+            MappingProxyType(fixed),
+            rules,
+            by_scheme,
+        )
 
     def _init(
         self,
@@ -85,6 +110,7 @@ class Graticule:
         bound: Mapping[str, str],
         fixed: Mapping[str, str],
         rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]],
+        resolvers: Mapping[str, Registered],
     ) -> None:
         if hasattr(self, "_schema"):
             # __init__ called again on a built engine: refuse rather than change it in place.
@@ -94,24 +120,37 @@ class Graticule:
         object.__setattr__(self, "_bound", bound)
         object.__setattr__(self, "_fixed", fixed)
         object.__setattr__(self, "_rules", rules)
+        object.__setattr__(self, "_resolvers", resolvers)
 
     @classmethod
-    def load(cls, source: YamlSource, *, ambient: Mapping[str, str] | None = None) -> Graticule:
+    def load(
+        cls,
+        source: YamlSource,
+        *,
+        ambient: Mapping[str, str] | None = None,
+        resolvers: Iterable[Resolver] | None = (),
+    ) -> Graticule:
         """Read a YAML configuration file (a path or an open stream) and build an engine from it.
 
         Each rule records the file and line it was written at. Raise :class:`SchemaError` listing
         every problem, each with its line, if the file is invalid. Needs PyYAML (the
         ``graticule[yaml]`` extra): without it, raise :class:`ImportError`.
         """
-        return cls(load_schema(source), ambient=ambient)
+        return cls(load_schema(source), ambient=ambient, resolvers=resolvers)
 
     @classmethod
-    def from_dict(cls, data: object, *, ambient: Mapping[str, str] | None = None) -> Graticule:
+    def from_dict(
+        cls,
+        data: object,
+        *,
+        ambient: Mapping[str, str] | None = None,
+        resolvers: Iterable[Resolver] | None = (),
+    ) -> Graticule:
         """Validate a configuration document (plain Python data) and build an engine from it.
 
         Raise :class:`SchemaError` listing every problem if the document is invalid.
         """
-        return cls(parse_schema(data), ambient=ambient)
+        return cls(parse_schema(data), ambient=ambient, resolvers=resolvers)
 
     # -- inspection ----------------------------------------------------------------------------
 
@@ -140,7 +179,8 @@ class Graticule:
         raise AttributeError(f"{type(self).__name__} is immutable")
 
     # An immutable engine is its own copy. Pickling rebuilds it from the schema, the ambient
-    # values and the bound dimensions, which needs every value to be picklable.
+    # values, the resolvers and the bound dimensions, which needs every value and every resolver
+    # to be picklable.
     def __copy__(self) -> Graticule:
         return self
 
@@ -150,7 +190,8 @@ class Graticule:
     def __reduce__(self) -> tuple[Any, ...]:
         # An unbound engine has no ambient names; with no ambient dimensions, None and {} agree.
         ambient = {n: self._fixed[n] for n in self._ambient} if self._ambient else None
-        return (_rebuild, (type(self), self._schema, ambient, dict(self._bound)))
+        resolvers = tuple(entry.resolver for entry in self._resolvers.values())
+        return (_rebuild, (type(self), self._schema, ambient, resolvers, dict(self._bound)))
 
     # -- lookups -------------------------------------------------------------------------------
 
@@ -158,10 +199,16 @@ class Graticule:
         """Select the value of ``key`` at the cell given by the fixed and ``declared`` coordinates.
 
         A list or mapping value is returned as a deep copy, so changing it affects nothing else.
-        A :class:`Ref` is returned as-is; it is not dereferenced.
+        A :class:`Ref` is dereferenced by the resolver registered for its scheme, which receives
+        the full cell as its query. A sensitive resolver's result is wrapped in :class:`Secret`.
+        Raise :class:`UnknownSchemeError` if no resolver handles the scheme, and
+        :class:`ResolverError`, chained to the resolver's exception, if the resolver fails.
         """
         cell = self._cell(key, declared)
-        return _copy_value(self._select(key, cell).value)
+        rule = self._select(key, cell)
+        if isinstance(rule.value, Ref):
+            return self._dereference(key, cell, rule, rule.value)
+        return _copy_value(rule.value)
 
     def bind(self, /, **declared: str) -> Graticule:
         """Return a view of this engine with the given dimensions fixed as well.
@@ -180,6 +227,7 @@ class Graticule:
             MappingProxyType({n: bound[n] for n in order if n in bound}),
             MappingProxyType({n: fixed[n] for n in order if n in fixed}),
             self._rules,
+            self._resolvers,
         )
         return view
 
@@ -226,6 +274,25 @@ class Graticule:
         for name, value in declared.items():
             _check_value(prefix, dimensions[name], value)
 
+    def _dereference(self, key: str, cell: Mapping[str, str], rule: Rule, ref: Ref) -> Any:
+        """Fetch the value ``ref`` names (DESIGN.md §8).
+
+        No error may include that value. This frame's locals show up in tracebacks that capture
+        them, so it holds no resolver (whose repr is user code), only its masked registration,
+        and the value exists here only after the resolver has returned.
+        """
+        query = MappingProxyType(dict(cell))
+        entry = self._resolvers.get(ref.scheme)
+        if entry is None:
+            raise UnknownSchemeError(key, query, rule, ref, self._resolvers)
+        try:
+            value = entry.resolver.resolve(ref, query)
+        except Exception as exc:
+            raise ResolverError(key, query, rule, ref, _type_name(exc)) from exc
+        if entry.sensitive and not isinstance(value, Secret):
+            return Secret(value)
+        return value
+
     def _select(self, key: str, cell: Mapping[str, str]) -> Rule:
         """Return the single maximal matching rule (DESIGN.md §5 steps 1-3)."""
         matching = [
@@ -248,10 +315,11 @@ def _rebuild(
     cls: type[Graticule],
     schema: Schema,
     ambient: Mapping[str, str] | None,
+    resolvers: tuple[Resolver, ...],
     bound: Mapping[str, str],
 ) -> Graticule:
     """Unpickle an engine or view (see Graticule.__reduce__)."""
-    engine = cls(schema, ambient=ambient)
+    engine = cls(schema, ambient=ambient, resolvers=resolvers)
     return engine.bind(**bound) if bound else engine
 
 
@@ -314,6 +382,13 @@ def _check_value(prefix: str, dimension: Dimension, value: object) -> None:
             f"{prefix}{value!r} is not a value of dimension {dimension.name!r} "
             f"(expected one of: {', '.join(dimension.values)})"
         )
+
+
+def _type_name(exc: BaseException) -> str:
+    cls = type(exc)
+    return (
+        cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
+    )
 
 
 def _names(names: Sequence[str]) -> str:
