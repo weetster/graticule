@@ -331,7 +331,8 @@ class Resolver(Protocol):
 
 `sensitive` and `validate` are optional, which a `Protocol` cannot express, so the exported
 `Resolver` type declares only `scheme` and `resolve`, and the engine reads the other two only if
-they are present.
+they are present. All of a resolver's attributes are read once, when the engine is built, so
+changing `sensitive` afterwards has no effect.
 
 - **`Ref`** holds the scheme and the rest of the string (`vault:secret/data/db/app_rw#password` →
   scheme `vault`, path `secret/data/db/app_rw#password`). How the path is interpreted is entirely up to
@@ -345,7 +346,8 @@ they are present.
   returned without touching a resolver, so a configuration with no references needs no resolvers.
   A resolver is called on every lookup that selects a reference.
 - **Caching, TTLs, leases, and rotation belong to the resolver.** Graticule may ship an optional
-  `cached(resolver, ttl=...)` wrapper, but the core does not cache.
+  `cached(resolver, ttl=...)` wrapper, but the core does not cache. Results are returned without
+  copying, so a caching resolver should hand out copies of mutable results.
 - **Errors** from a resolver (any `Exception`) are wrapped in `ResolverError`, chained to the
   original, which carries the key, the cell, the rule, and the reference (never the value). Its
   message names the original exception's type but not its message, which may quote fetched data.
@@ -361,10 +363,11 @@ g = Graticule.load("graticule.yaml", ambient=..., resolvers=[HvacResolver(client
 ```
 
 `load`, `from_dict` and `Graticule(schema, ...)` all take `resolvers=`, and views made by `bind()`
-share their parent's. Two resolvers claiming the same scheme raise `DuplicateSchemeError` when the
-engine is built, naming every such scheme. An object that is not a resolver (no valid `scheme`
-string, no callable `resolve`, a non-bool `sensitive`, a non-callable `validate`) raises
-`TypeError`. Pickling an engine pickles its resolvers too. Graticule does not discover resolvers from
+share their parent's; `resolvers=None` means none. Two resolvers claiming the same scheme raise
+`DuplicateSchemeError` when the engine is built, naming every such scheme. An object that is not a
+resolver (no valid `scheme` string, no callable `resolve`, a non-bool `sensitive`, a non-callable
+`validate`) raises `TypeError`, which lists every such object, and any duplicated scheme, at once.
+Pickling an engine pickles its resolvers too. Graticule does not discover resolvers from
 installed packages (no entry points): which resolver handles a scheme, and how it authenticates, is
 always visible in the code that builds the engine. Third-party packages (e.g. `graticule-hvac`,
 `graticule-aws-secrets`) export resolver classes for users to import; a `from_env()` constructor is
@@ -374,10 +377,14 @@ the suggested convention for a resolver that configures itself from the environm
 
 Values from sensitive resolvers are returned wrapped in `Secret`, whose `repr`/`str` (and
 formatting) are masked as `**********`; `secret.reveal()` returns the underlying value. A resolver
-that already returns a `Secret` is not wrapped twice. Secrets compare and hash by value and are
-immutable; pickling one stores the value in the clear. No error message Graticule produces contains
-a resolved value. `explain()` and `check()` show references, never
-resolved values.
+that already returns a `Secret` is not wrapped twice. Secrets compare and hash by value (not in
+constant time), are true when their value is, and are immutable; pickling one stores the value in
+the clear. `explain()` and `check()` show references, never resolved values.
+
+No message Graticule produces contains a resolved value, and none shows a resolver's `repr`, which
+may hold credentials: resolvers are named by class. Graticule's own frames hold no resolved value
+when an error is raised, so a traceback that captures locals shows none. A resolver's own frames
+and `repr` are its responsibility: a `repr` must not show fetched data.
 
 ### Example resolver (user code, not part of graticule)
 

@@ -4,6 +4,7 @@ import copy
 import pickle
 import traceback
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -92,6 +93,10 @@ class ValidatingResolver(PlainResolver):
 
     def validate(self, ref: Ref) -> None:
         self.validated.append(ref)
+
+
+class SubSecret(Secret[str]):
+    __slots__ = ()
 
 
 def make(*resolvers: Resolver, ambient: Mapping[str, str] | None = None) -> Graticule:
@@ -211,6 +216,25 @@ class TestSecret:
         assert hash(Secret("a")) == hash(Secret("a"))
         assert len({Secret("a"), Secret("a"), Secret("b")}) == 2
 
+    def test_generic(self) -> None:
+        secret = Secret[str](PASSWORD)
+        assert secret.reveal() == PASSWORD
+
+    @pytest.mark.parametrize(
+        ("value", "truth"), [("", False), (None, False), (False, False), ("x", True), ([0], True)]
+    )
+    def test_truth_follows_the_value(self, value: object, truth: bool) -> None:
+        assert bool(Secret(value)) is truth
+
+    def test_no_dict(self) -> None:
+        with pytest.raises(TypeError):
+            vars(Secret(PASSWORD))
+
+    def test_subclass_pickles_as_itself(self) -> None:
+        copied = pickle.loads(pickle.dumps(SubSecret(PASSWORD)))
+        assert type(copied) is SubSecret
+        assert copied.reveal() == PASSWORD
+
     def test_immutable(self) -> None:
         secret = Secret(PASSWORD)
         with pytest.raises(AttributeError):
@@ -313,6 +337,21 @@ class TestResolverError:
         shown = traceback.TracebackException.from_exception(err, capture_locals=True)
         assert PASSWORD not in "".join(shown.format(chain=False))
 
+    def test_resolver_repr_not_in_graticule_traceback(self) -> None:
+        class CachingResolver(FailingResolver):
+            def __repr__(self) -> str:
+                return f"<cache {{'vault:old': {PASSWORD!r}}}>"
+
+        with pytest.raises(ResolverError) as excinfo:
+            make(CachingResolver(KeyError("x"))).resolve("db.password", component="worker")
+        shown = traceback.TracebackException.from_exception(excinfo.value, capture_locals=True)
+        assert PASSWORD not in "".join(shown.format(chain=False))
+
+    def test_cause_type(self) -> None:
+        with pytest.raises(ResolverError) as excinfo:
+            make(FailingResolver(KeyError("x"))).resolve("db.password", component="worker")
+        assert excinfo.value.cause_type == "KeyError"
+
     def test_resolved_secret_not_in_later_traceback(self) -> None:
         g = make(PlainResolver())
         value = g.resolve("db.password", component="worker")
@@ -408,7 +447,7 @@ class TestRegistration:
             (type("NoResolve", (), {"scheme": "vault"})(), "has no 'resolve' method"),
             (
                 type("Bad", (Named,), {"sensitive": "yes"})("vault"),
-                "has 'sensitive' 'yes', which is not a bool",
+                "has a 'sensitive' of type str, not bool",
             ),
             (
                 type("Bad", (Named,), {"validate": 3})("vault"),
@@ -420,10 +459,85 @@ class TestRegistration:
         with pytest.raises(TypeError, match=match):
             make(resolver)
 
-    @pytest.mark.parametrize("resolvers", [Named("vault"), "vault", {"vault": Named("vault")}])
-    def test_resolvers_must_be_a_sequence(self, resolvers: Any) -> None:
-        with pytest.raises(TypeError, match="resolvers must be a sequence"):
+    @pytest.mark.parametrize(
+        ("resolvers", "kind"),
+        [(Named("vault"), "Named"), ("vault", "str"), ({"vault": Named("vault")}, "dict")],
+    )
+    def test_resolvers_must_be_a_sequence(self, resolvers: Any, kind: str) -> None:
+        with pytest.raises(TypeError) as excinfo:
             Graticule.from_dict(DOC, resolvers=resolvers)
+        assert str(excinfo.value) == f"resolvers must be a sequence of resolvers, not {kind}"
+
+    def test_none_means_no_resolvers(self) -> None:
+        g = Graticule.from_dict(DOC, ambient={"env": "production"}, resolvers=None)
+        assert g.resolve("db.user", component="worker") == "app"
+        with pytest.raises(UnknownSchemeError):
+            g.resolve("db.password", component="worker")
+
+    def test_validate_none_is_accepted(self) -> None:
+        resolver = type("NoValidate", (Named,), {"validate": None})("vault")
+        assert make(resolver).resolve("db.password", component="worker") == Secret("vault")
+
+    def test_generator_on_load(self, tmp_path: Path) -> None:
+        path = tmp_path / "g.yaml"
+        path.write_text(
+            "dimensions:\n  env: { values: [prod] }\nkeys:\n  k:\n"
+            "    - when: {}\n      value: { ref: 'vault:x' }\n"
+        )
+        g = Graticule.load(path, resolvers=(Named(s) for s in ["vault"]))
+        assert g.resolve("k", env="prod") == Secret("vault")
+
+    def test_every_problem_is_reported_at_once(self) -> None:
+        with pytest.raises(TypeError) as excinfo:
+            make(Named("vault"), Named("vault"), object(), Named("a b"))  # type: ignore[arg-type]
+        assert str(excinfo.value) == (
+            "invalid resolvers (3 problems):\n"
+            "  resolvers[2] (builtins.object) has no 'scheme' string\n"
+            "  resolvers[3] (test_resolvers.Named) has scheme 'a b', which is not a valid scheme "
+            "(a letter, then letters, digits, '+', '-' or '.'; no ':')\n"
+            "  more than one resolver for the same scheme: "
+            "'vault' by test_resolvers.Named, test_resolvers.Named"
+        )
+
+    def test_messages_never_show_a_resolver_repr(self) -> None:
+        @dataclass
+        class LeakyRepr:
+            token: str
+            scheme: str = "vault"
+            sensitive: Any = "yes"
+
+            def resolve(self, ref: Ref, query: Query) -> str:
+                return ""
+
+        leaky = LeakyRepr(PASSWORD)
+        for resolvers in ([leaky], [leaky, LeakyRepr(PASSWORD, sensitive=True)]):
+            with pytest.raises(TypeError) as excinfo:
+                make(*resolvers)
+            assert PASSWORD not in str(excinfo.value)
+        with pytest.raises(TypeError) as excinfo:
+            Graticule.from_dict(DOC, resolvers=leaky)  # type: ignore[arg-type]
+        assert PASSWORD not in str(excinfo.value)
+
+    def test_sensitive_is_read_once(self) -> None:
+        resolver = RecordingResolver(sensitive=True)
+        g = make(resolver)
+        resolver.sensitive = False
+        assert isinstance(g.resolve("db.password", component="worker"), Secret)
+
+    def test_sensitive_property_is_read_once(self) -> None:
+        class Flaky(PlainResolver):
+            reads = 0
+
+            @property
+            def sensitive(self) -> bool:
+                type(self).reads += 1
+                if type(self).reads > 1:
+                    raise RuntimeError("read again")
+                return True
+
+        g = make(Flaky())
+        assert g.resolve("db.password", component="worker") == Secret(PASSWORD)
+        assert g.resolve("db.password", component="worker") == Secret(PASSWORD)
 
 
 class TestEngineCopies:

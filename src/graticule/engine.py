@@ -21,7 +21,7 @@ from graticule.errors import (
 )
 from graticule.loader import YamlSource, load_schema
 from graticule.model import Dimension, Ref, Rule, Schema
-from graticule.resolvers import Resolver, Secret, is_sensitive, registry
+from graticule.resolvers import Registered, Resolver, Secret, registry
 from graticule.schema import check_schema, parse_schema
 
 __all__ = ["Graticule"]
@@ -55,20 +55,21 @@ class Graticule:
     _fixed: Mapping[str, str]
     # Each key's rules with their `when` as a set of pairs, for the domination check.
     _rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]]
-    # The registered resolvers, by scheme, in registration order.
-    _resolvers: Mapping[str, Resolver]
+    # The registered resolvers and their sensitivity, by scheme, in registration order.
+    _resolvers: Mapping[str, Registered]
 
     def __init__(
         self,
         schema: Schema,
         *,
         ambient: Mapping[str, str] | None = None,
-        resolvers: Iterable[Resolver] = (),
+        resolvers: Iterable[Resolver] | None = (),
     ) -> None:
         """Build an engine from a schema. Raise :class:`SchemaError` if it is inconsistent.
 
-        Raise :class:`TypeError` if an item of ``resolvers`` is not a resolver, and
-        :class:`DuplicateSchemeError` if two of them claim the same scheme.
+        ``resolvers=None`` is the same as no resolvers. Raise :class:`TypeError` listing every
+        item of ``resolvers`` that is not a resolver, and :class:`DuplicateSchemeError` if two of
+        them claim the same scheme.
         """
         check_schema(schema)
         by_scheme = registry(resolvers)
@@ -109,7 +110,7 @@ class Graticule:
         bound: Mapping[str, str],
         fixed: Mapping[str, str],
         rules: Mapping[str, tuple[tuple[Rule, frozenset[tuple[str, str]]], ...]],
-        resolvers: Mapping[str, Resolver],
+        resolvers: Mapping[str, Registered],
     ) -> None:
         if hasattr(self, "_schema"):
             # __init__ called again on a built engine: refuse rather than change it in place.
@@ -127,7 +128,7 @@ class Graticule:
         source: YamlSource,
         *,
         ambient: Mapping[str, str] | None = None,
-        resolvers: Iterable[Resolver] = (),
+        resolvers: Iterable[Resolver] | None = (),
     ) -> Graticule:
         """Read a YAML configuration file (a path or an open stream) and build an engine from it.
 
@@ -143,7 +144,7 @@ class Graticule:
         data: object,
         *,
         ambient: Mapping[str, str] | None = None,
-        resolvers: Iterable[Resolver] = (),
+        resolvers: Iterable[Resolver] | None = (),
     ) -> Graticule:
         """Validate a configuration document (plain Python data) and build an engine from it.
 
@@ -189,7 +190,7 @@ class Graticule:
     def __reduce__(self) -> tuple[Any, ...]:
         # An unbound engine has no ambient names; with no ambient dimensions, None and {} agree.
         ambient = {n: self._fixed[n] for n in self._ambient} if self._ambient else None
-        resolvers = tuple(self._resolvers.values())
+        resolvers = tuple(entry.resolver for entry in self._resolvers.values())
         return (_rebuild, (type(self), self._schema, ambient, resolvers, dict(self._bound)))
 
     # -- lookups -------------------------------------------------------------------------------
@@ -274,16 +275,21 @@ class Graticule:
             _check_value(prefix, dimensions[name], value)
 
     def _dereference(self, key: str, cell: Mapping[str, str], rule: Rule, ref: Ref) -> Any:
-        """Fetch the value ``ref`` names (DESIGN.md §8). No error may include that value."""
+        """Fetch the value ``ref`` names (DESIGN.md §8).
+
+        No error may include that value. This frame's locals show up in tracebacks that capture
+        them, so it holds no resolver (whose repr is user code), only its masked registration,
+        and the value exists here only after the resolver has returned.
+        """
         query = MappingProxyType(dict(cell))
-        resolver = self._resolvers.get(ref.scheme)
-        if resolver is None:
+        entry = self._resolvers.get(ref.scheme)
+        if entry is None:
             raise UnknownSchemeError(key, query, rule, ref, self._resolvers)
         try:
-            value = resolver.resolve(ref, query)
+            value = entry.resolver.resolve(ref, query)
         except Exception as exc:
             raise ResolverError(key, query, rule, ref, _type_name(exc)) from exc
-        if is_sensitive(resolver) and not isinstance(value, Secret):
+        if entry.sensitive and not isinstance(value, Secret):
             return Secret(value)
         return value
 

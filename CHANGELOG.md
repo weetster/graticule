@@ -37,7 +37,7 @@ All notable changes to this project are documented here. The format is based on
   or `Graticule(schema)`, and `resolve()` dereferences a selected `Ref` through the resolver for
   its scheme, passing it the full query. The `Resolver` protocol and the `Query` type are exported.
 - `Secret`, which wraps results from sensitive resolvers (the default) and masks them in `repr`,
-  `str` and formatting; `reveal()` returns the value.
+  `str` and formatting; `reveal()` returns the value. A `Secret` is true when its value is.
 - `ResolverError` (chained to the resolver's exception, never quoting a value),
   `UnknownSchemeError` for a reference with no resolver, and `DuplicateSchemeError` when two
   resolvers claim the same scheme.

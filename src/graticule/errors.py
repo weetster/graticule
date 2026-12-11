@@ -1,6 +1,8 @@
 """The Graticule error hierarchy (DESIGN.md §10).
 
-Every exception the library raises derives from :class:`GraticuleError`.
+Every error about a configuration, a lookup or a resolver derives from :class:`GraticuleError`.
+Arguments of the wrong kind passed by code, such as an object that is not a resolver, raise
+:class:`TypeError` as usual in Python.
 """
 
 from __future__ import annotations
@@ -182,21 +184,28 @@ class _DereferenceError(GraticuleError):
 class ResolverError(_DereferenceError):
     """A resolver raised an exception while dereferencing a reference.
 
-    The resolver's exception is chained as ``__cause__``. The message names only its type, since
-    the resolver's own message may quote data it fetched.
+    The resolver's exception is chained as ``__cause__``, and ``cause_type`` names its type. The
+    message names only the type, since the resolver's own message may quote data it fetched.
     """
 
+    cause_type: str
+
     def __init__(
-        self, key: str, cell: Mapping[str, str], rule: Rule, ref: Ref, cause: str = "an error"
+        self,
+        key: str,
+        cell: Mapping[str, str],
+        rule: Rule,
+        ref: Ref,
+        cause_type: str = "an error",
     ) -> None:
-        self._cause = cause
+        self.cause_type = cause_type
         super().__init__(key, cell, rule, ref)
 
     def _problem(self) -> str:
-        return f"resolving {self.ref} raised {self._cause}"
+        return f"resolving {self.ref} raised {self.cause_type}"
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (type(self), (self.key, dict(self.cell), self.rule, self.ref, self._cause))
+        return (type(self), (self.key, dict(self.cell), self.rule, self.ref, self.cause_type))
 
 
 class UnknownSchemeError(_DereferenceError):
