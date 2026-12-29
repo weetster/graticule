@@ -52,6 +52,8 @@ Before calling a change done, run `uv run tox -e lint,type` and `uv run pytest` 
 - Everything is typed and passes `mypy --strict`, tests included. The package ships `py.typed`.
 - Ruff sets the line length (100) and the lint rule set. Markdown files are excluded from ruff, so
   keep any code samples in the docs aligned by hand.
+- The project does not use Sphinx, so don't format comments for it: write plain `#` comments,
+  not `#:` markers.
 - The package uses the src layout (`src/graticule/`), and tests go in `tests/`.
 - Every behavior change needs tests. Static checking means "whole space, brute force", so tests
   should cover gaps, ambiguities, and dead rules over small explicit spaces.
