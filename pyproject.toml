@@ -41,7 +41,7 @@ Issues = "https://github.com/weetster/graticule/issues"
 # PyYAML is required for the tests, so the YAML loader is always tested (DECISIONS.md D21).
 test = ["pytest>=8.3", "pyyaml>=6.0"]
 lint = ["ruff>=0.8"]
-type = ["mypy>=1.13", "types-pyyaml>=6.0", { include-group = "test" }]
+type = ["mypy>=1.13", "types-pyyaml>=6.0.12.20261229", { include-group = "test" }]
 dev = [
     { include-group = "test" },
     { include-group = "lint" },
