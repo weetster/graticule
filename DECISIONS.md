@@ -456,3 +456,14 @@ down as heavier than the project needs and off-putting to contributors.
 3.11 is the oldest CPython still maintained. `requires-python` has no upper bound, because upper
 bounds cause resolution trouble for users. The core has no dependencies; YAML support is an
 optional extra imported lazily.
+
+### D29. tox environments install from `uv.lock`
+
+*Decided 2026-12-29, after a new types-pyyaml release broke CI's type check with no change of ours.*
+
+tox used to resolve each environment's dependency group afresh, so CI could pick up a release newer
+than `uv.lock` pins even under `uv run --locked`. Every tox environment now uses tox-uv's
+`uv-venv-lock-runner`, which runs `uv sync --locked`: CI and local runs use exactly the locked
+versions, and a new release reaches CI only when someone updates the lock. Tests still run against a
+built wheel rather than an editable install, and the lint environment does not install the project.
+The cost is that the lock must be refreshed (`uv lock --upgrade`) to test against new releases.

@@ -86,12 +86,16 @@ skip_missing_interpreters = true
 
 [tool.tox.env_run_base]
 description = "Run tests on {env_name}"
+# Install exactly what uv.lock pins (uv sync --locked), so a new release of a dependency can't
+# change CI until the lock is updated. Tests run against a built wheel, not an editable install.
+runner = "uv-venv-lock-runner"
+package = "wheel"
 dependency_groups = ["test"]
 commands = [["pytest", { replace = "posargs", extend = true }]]
 
 [tool.tox.env.lint]
 description = "Check formatting and lint rules"
-skip_install = true
+uv_sync_flags = ["--no-install-project"]
 dependency_groups = ["lint"]
 commands = [
     ["ruff", "format", "--check", "."],
