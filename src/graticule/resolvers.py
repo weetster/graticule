@@ -16,8 +16,8 @@ from graticule.model import SCHEME_PATTERN, Ref
 
 __all__ = ["Query", "Registered", "Resolver", "Secret", "registry"]
 
-#: The full cell a value was selected at, passed to :meth:`Resolver.resolve`: every dimension
-#: and its value, in the schema's dimension order. It is read-only.
+# The full cell a value was selected at, passed to Resolver.resolve: every dimension and its
+# value, in the schema's dimension order. It is read-only.
 Query = Mapping[str, str]
 
 T = TypeVar("T")
@@ -58,9 +58,11 @@ class Secret(Generic[T]):
     """A value from a sensitive resolver, masked when printed.
 
     ``repr()``, ``str()`` and formatting show ``**********``; :meth:`reveal` returns the value.
-    Two secrets are equal when their values are (not in constant time), and a secret is true
-    when its value is, so ``if not secret`` catches an empty one. A secret can be copied and
-    pickled, and pickling stores the value in the clear.
+    Two secrets are equal when their values are, and a secret is true when its value is, so
+    ``if not secret`` catches an empty one. Equality uses the value's own ``==``, whose running
+    time can reveal how much of a guess matched, so do not use it to check untrusted input
+    against a credential; use :func:`hmac.compare_digest` on the revealed values instead. A
+    secret can be copied and pickled, and pickling stores the value in the clear.
     """
 
     __slots__ = ("_value",)
@@ -118,11 +120,10 @@ class Registered(NamedTuple):
 def registry(resolvers: Iterable[Resolver] | None) -> Mapping[str, Registered]:
     """Index resolvers by scheme, checking that each one is a usable resolver.
 
-    ``None`` means no resolvers. Raise :class:`TypeError` listing every object that is not a
-    resolver (no valid ``scheme``, no callable ``resolve``, a ``sensitive`` that is not a bool,
-    or a ``validate`` that is not callable), together with any duplicated scheme. If every item
-    is a resolver, raise :class:`DuplicateSchemeError` naming every scheme claimed more than
-    once. Messages name resolvers by class, never by ``repr``, which may hold credentials.
+    ``None`` means no resolvers. Raise :class:`TypeError` listing every problem at once if any
+    item is not a usable resolver. Raise :class:`DuplicateSchemeError` if more than one resolver
+    claims the same scheme. Messages name resolvers by class, never by ``repr``, which may hold
+    credentials.
     """
     if resolvers is None:
         return MappingProxyType({})

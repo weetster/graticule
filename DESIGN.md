@@ -377,9 +377,10 @@ the suggested convention for a resolver that configures itself from the environm
 
 Values from sensitive resolvers are returned wrapped in `Secret`, whose `repr`/`str` (and
 formatting) are masked as `**********`; `secret.reveal()` returns the underlying value. A resolver
-that already returns a `Secret` is not wrapped twice. Secrets compare and hash by value (not in
-constant time), are true when their value is, and are immutable; pickling one stores the value in
-the clear. `explain()` and `check()` show references, never resolved values.
+that already returns a `Secret` is not wrapped twice. Secrets compare and hash by value, are true
+when their value is, and are immutable; pickling one stores the value in the clear. Equality uses
+the value's own `==`, which is not constant-time, so code that checks untrusted input against a
+credential should use `hmac.compare_digest` on the revealed values. `explain()` and `check()` show references, never resolved values.
 
 No message Graticule produces contains a resolved value, and none shows a resolver's `repr`, which
 may hold credentials: resolvers are named by class. Graticule's own frames hold no resolved value
