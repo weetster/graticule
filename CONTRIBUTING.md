@@ -62,7 +62,8 @@ uv run tox -e type             # mypy
 
 tox uses uv to create its environments, so missing Python versions can be installed with
 `uv python install 3.11 3.12 3.13 3.14 3.15`. Versions that are not installed are skipped locally;
-CI runs all of them.
+CI runs all of them. Every environment installs the versions pinned in `uv.lock`, so after
+changing dependencies in `pyproject.toml`, run `uv lock` and commit the result.
 
 To auto-format and fix lint issues: `uv run ruff format . && uv run ruff check --fix .`
 

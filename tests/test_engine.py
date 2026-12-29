@@ -22,6 +22,7 @@ from graticule import (
     UndefinedError,
     UnknownDimensionError,
     UnknownKeyError,
+    UnknownSchemeError,
     parse_schema,
 )
 from graticule.schema import check_schema
@@ -138,10 +139,10 @@ class TestDesignExample:
         worker = prod_cloud.bind(component="worker")
         assert worker.resolve("db.user", connection="direct") == "app_ro"
 
-    def test_ref_is_returned_as_is(self, prod_cloud: Graticule) -> None:
-        value = prod_cloud.resolve("db.password", component="manager", connection="direct")
-        assert value == Ref("vault", "secret/data/db/app_rw#password")
-        assert value is prod_cloud.resolve("db.password", component="manager", connection="direct")
+    def test_ref_needs_a_resolver(self, prod_cloud: Graticule) -> None:
+        with pytest.raises(UnknownSchemeError) as excinfo:
+            prod_cloud.resolve("db.password", component="manager", connection="direct")
+        assert excinfo.value.ref == Ref("vault", "secret/data/db/app_rw#password")
 
 
 class TestOverlapExample:

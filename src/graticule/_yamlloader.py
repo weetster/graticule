@@ -109,17 +109,15 @@ class LocatingLoader(yaml.SafeLoader):
 
     # -- composing -------------------------------------------------------------------------
 
-    # types-pyyaml declares `index` as int and `anchor` as a dict; PyYAML passes a key node, an
-    # int or None, and a str or None. Hence the ignores on these two overrides.
-    def compose_node(self, parent: Node | None, index: _Index) -> Node | None:
+    def compose_node(self, parent: Node | None, index: _Index) -> Node:
         is_alias = self.check_event(yaml.AliasEvent)
-        node = super().compose_node(parent, index)  # type: ignore[arg-type]
-        if node is not None and not is_alias:  # an alias is located where its anchor is
+        node = super().compose_node(parent, index)
+        if not is_alias:  # an alias is located where its anchor is
             self.parents[node] = (parent, index)
         return node
 
-    def compose_mapping_node(self, anchor: str | None) -> MappingNode:  # type: ignore[override]
-        node = super().compose_mapping_node(anchor)  # type: ignore[arg-type]
+    def compose_mapping_node(self, anchor: str | None) -> MappingNode:
+        node = super().compose_mapping_node(anchor)
         # Checked here, before PyYAML merges or builds anything, so each mapping is checked
         # exactly once and as written.
         first: dict[Hashable, Node] = {}

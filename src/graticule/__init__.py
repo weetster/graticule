@@ -7,6 +7,7 @@ from graticule.engine import Graticule
 from graticule.errors import (
     AmbientOverrideError,
     AmbiguityError,
+    DuplicateSchemeError,
     GraticuleError,
     IncompleteQueryError,
     RebindError,
@@ -20,6 +21,7 @@ from graticule.errors import (
     UnknownSchemeError,
 )
 from graticule.model import Dimension, Ref, Rule, Schema, SourceLocation
+from graticule.resolvers import Query, Resolver, Secret
 from graticule.schema import parse_schema
 
 try:
@@ -31,17 +33,21 @@ __all__ = [
     "AmbientOverrideError",
     "AmbiguityError",
     "Dimension",
+    "DuplicateSchemeError",
     "Graticule",
     "GraticuleError",
     "IncompleteQueryError",
+    "Query",
     "RebindError",
     "Ref",
     "RefError",
+    "Resolver",
     "ResolverError",
     "Rule",
     "Schema",
     "SchemaError",
     "SchemaProblem",
+    "Secret",
     "SourceLocation",
     "UndefinedError",
     "UnknownDimensionError",

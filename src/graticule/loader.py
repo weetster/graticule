@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = ["YamlSource", "load_schema"]
 
-#: A path to a YAML file, or an open stream (text or binary) to read it from.
+# A path to a YAML file, or an open stream (text or binary) to read it from.
 YamlSource = str | os.PathLike[str] | IO[str] | IO[bytes]
 
 
