@@ -41,3 +41,9 @@ All notable changes to this project are documented here. The format is based on
 - `ResolverError` (chained to the resolver's exception, never quoting a value),
   `UnknownSchemeError` for a reference with no resolver, and `DuplicateSchemeError` when two
   resolvers claim the same scheme.
+- `Graticule.explain()`, which shows why a lookup selects what it does: the winning rule, the
+  rules it beat, and each rule that does not match with the dimensions that exclude it, with
+  file and line when the rules came from a file. Ambiguous and undefined cells are explained
+  instead of raised, and references are shown as written, never resolved. It returns an
+  immutable `Explanation` (with `Outcome`, `BeatenRule` and `UnmatchedRule`), whose `str()` is
+  an aligned text report.

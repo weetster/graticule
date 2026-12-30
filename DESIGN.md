@@ -419,15 +419,26 @@ print(g.explain("db.host", component="worker", connection="pooler"))
 db.host @ {env: production, site: cloud, connection: pooler, component: worker}
   = "pgbouncer.cloud.internal"
 
-  WON      {site: cloud, connection: pooler}      graticule.yaml:23
-  BEATEN   {site: cloud}                          graticule.yaml:21   (less specific than winner)
-  NO MATCH {site: onprem}                         graticule.yaml:19   (site is cloud)
+  WON      {site: cloud, connection: pooler}   graticule.yaml:23
+  BEATEN   {site: cloud}                       graticule.yaml:21   (less specific than winner)
+  NO MATCH {site: onprem}                      graticule.yaml:19   (site is cloud)
 ```
 
 `explain()` returns a structured object (winner, beaten rules, non-matching rules with the excluding
-dimension, source locations); the text above is its `__str__`. For an ambiguous cell it lists every
-maximal rule. It never dereferences references. A CLI form is
-`graticule explain graticule.yaml db.host env=production site=cloud ...`.
+dimension, source locations); the text above is its `__str__`. It validates the query exactly as
+`resolve()` does, but an ambiguous or undefined cell is explained rather than raised. For an
+ambiguous cell it lists every maximal rule as `TIED`, with its value, and suggests the `when` that
+would decide them; a beaten rule then names the tied rules that dominate it. Rules appear grouped
+(winner or tied, beaten, no match), in document order within each group, and the source column is
+left out when no rule has a source (an engine built with `from_dict`). It never dereferences
+references: a reference is shown as written, e.g. `= ref vault:secret/data/db/app_ro#password`.
+A CLI form is `graticule explain graticule.yaml db.host env=production site=cloud ...`.
+
+The structured object is an immutable `Explanation` with `key`, `cell`, `outcome` (an `Outcome`:
+`won`, `ambiguous` or `undefined`), `winner` (or `None`), `maximal` (the winner, or every tied
+rule), `beaten` (each a `BeatenRule` with the `rule` and the maximal rules `by` which it is
+dominated) and `unmatched` (each an `UnmatchedRule` with the `rule` and the `dimensions` that
+exclude it). Its rules are copies, like those an `AmbiguityError` carries.
 
 ## 10. Python API sketch
 
@@ -441,7 +452,7 @@ class Graticule:
 
     def resolve(self, key: str, /, **declared) -> Any: ...
     def bind(self, /, **declared) -> "Graticule": ...
-    def explain(self, key: str, **declared) -> Explanation: ...
+    def explain(self, key: str, /, **declared) -> Explanation: ...
     def check(self, **slice) -> CheckReport: ...
 
     @property

@@ -19,6 +19,7 @@ from graticule.errors import (
     UnknownSchemeError,
     format_assignment,
 )
+from graticule.explain import BeatenRule, Explanation, UnmatchedRule
 from graticule.loader import YamlSource, load_schema
 from graticule.model import Dimension, Ref, Rule, Schema
 from graticule.resolvers import Registered, Resolver, Secret, registry
@@ -210,6 +211,36 @@ class Graticule:
             return self._dereference(key, cell, rule, rule.value)
         return _copy_value(rule.value)
 
+    def explain(self, key: str, /, **declared: str) -> Explanation:
+        """Explain how ``key`` is selected at the cell given by the fixed and ``declared`` values.
+
+        The lookup is validated exactly as :meth:`resolve` validates it, but an ambiguous or
+        undefined cell is explained rather than raised. No resolver is called: a reference is
+        shown as written. The explanation holds copies of the rules, not the engine's own.
+        """
+        cell = self._cell(key, declared)
+        rules = self._rules[key]
+        matching, maximal = _maximal(rules, cell)
+        copies = {id(rule): _copy_rule(rule) for rule, _ in rules}
+        winners = tuple(copies[id(rule)] for rule, _ in maximal)
+        beaten = tuple(
+            BeatenRule(
+                copies[id(rule)],
+                tuple(copies[id(top)] for top, top_pairs in maximal if pairs < top_pairs),
+            )
+            for rule, pairs in matching
+            if not any(rule is top for top, _ in maximal)
+        )
+        unmatched = tuple(
+            UnmatchedRule(
+                copies[id(rule)],
+                tuple(name for name, value in rule.when.items() if cell[name] != value),
+            )
+            for rule, _ in rules
+            if not any(rule is match for match, _ in matching)
+        )
+        return Explanation(key, cell, winners, beaten, unmatched)
+
     def bind(self, /, **declared: str) -> Graticule:
         """Return a view of this engine with the given dimensions fixed as well.
 
@@ -295,20 +326,31 @@ class Graticule:
 
     def _select(self, key: str, cell: Mapping[str, str]) -> Rule:
         """Return the single maximal matching rule (DESIGN.md §5 steps 1-3)."""
-        matching = [
-            (rule, pairs)
-            for rule, pairs in self._rules[key]
-            if all(cell[name] == value for name, value in rule.when.items())
-        ]
-        maximal = [
-            rule for rule, pairs in matching if not any(pairs < other for _, other in matching)
-        ]
+        maximal = [rule for rule, _ in _maximal(self._rules[key], cell)[1]]
         if not maximal:
             raise UndefinedError(key, cell)
         if len(maximal) > 1:
             # Copies, so the error does not hand out the engine's own value objects.
             raise AmbiguityError(key, cell, [_copy_rule(rule) for rule in maximal])
         return maximal[0]
+
+
+_Pairs = frozenset[tuple[str, str]]
+
+
+def _maximal(
+    rules: Iterable[tuple[Rule, _Pairs]], cell: Mapping[str, str]
+) -> tuple[list[tuple[Rule, _Pairs]], list[tuple[Rule, _Pairs]]]:
+    """Return the rules matching ``cell`` and, of those, the maximal ones (DESIGN.md §5)."""
+    matching = [
+        (rule, pairs)
+        for rule, pairs in rules
+        if all(cell[name] == value for name, value in rule.when.items())
+    ]
+    maximal = [
+        (rule, pairs) for rule, pairs in matching if not any(pairs < other for _, other in matching)
+    ]
+    return matching, maximal
 
 
 def _rebuild(
