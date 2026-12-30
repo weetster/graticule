@@ -438,7 +438,10 @@ The structured object is an immutable `Explanation` with `key`, `cell`, `outcome
 `won`, `ambiguous` or `undefined`), `winner` (or `None`), `maximal` (the winner, or every tied
 rule), `beaten` (each a `BeatenRule` with the `rule` and the maximal rules `by` which it is
 dominated) and `unmatched` (each an `UnmatchedRule` with the `rule` and the `dimensions` that
-exclude it). Its rules are copies, like those an `AmbiguityError` carries.
+exclude it). Its rules are copies, like those an `AmbiguityError` carries. Building one directly
+checks that its parts agree with each other and with the cell, and raises `ValueError` if not.
+Values are shown in YAML flow style, as written (strings quoted, `true`, `null`, `.inf`, ISO
+dates).
 
 ## 10. Python API sketch
 

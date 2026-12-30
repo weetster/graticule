@@ -1,6 +1,7 @@
 """Explaining a lookup: Graticule.explain and Explanation (DESIGN.md §9)."""
 
 import copy
+import datetime
 import itertools
 import pickle
 import textwrap
@@ -19,15 +20,19 @@ from graticule import (
     Outcome,
     RebindError,
     Ref,
+    ResolverError,
     Rule,
+    Schema,
     SourceLocation,
     UndefinedError,
     UnknownDimensionError,
     UnknownKeyError,
     UnknownSchemeError,
     UnmatchedRule,
+    parse_schema,
 )
-from graticule.explain import format_value
+from graticule.explain import _format_value
+from graticule.loader import load_schema
 from graticule.resolvers import Query
 
 FIXTURE = Path(__file__).parent / "fixtures" / "design_example.yaml"
@@ -125,7 +130,7 @@ def test_ambiguous_cell_lists_every_tied_rule() -> None:
     assert str(explanation) == textwrap.dedent(
         """\
         k @ {env: production, site: cloud, connection: pooler}
-          ambiguous: 2 rules match and none is more specific than the others
+          ambiguous: 2 rules tie for most specific
           add a rule for {env: production, site: cloud, connection: pooler} to decide
 
           TIED     {env: production, connection: pooler}   = "a"
@@ -180,10 +185,65 @@ def test_undefined_cell_lists_the_rules_that_miss() -> None:
         ({"host": "h", "port": 5432}, '{"host": "h", "port": 5432}'),
         ({"ref": "vault:x"}, '{"ref": "vault:x"}'),  # a `literal`-wrapped ref-looking mapping
         (Ref("vault", "secret/x#y"), "ref vault:secret/x#y"),
+        ([Ref("vault", "x")], "[ref vault:x]"),  # only a hand-built schema can nest a ref
+        ({2: "a", True: "b"}, '{2: "a", true: "b"}'),
+        (float("inf"), ".inf"),
+        (float("-inf"), "-.inf"),
+        (float("nan"), ".nan"),
+        (datetime.date(2024, 1, 31), "2024-01-31"),
+        (datetime.datetime(2024, 1, 31, 12, 30), "2024-01-31T12:30:00"),
+        (b"hello", "!!binary aGVsbG8="),
+        (frozenset(), "frozenset()"),
     ],
 )
 def test_format_value(value: object, text: str) -> None:
-    assert format_value(value) == text
+    assert _format_value(value) == text
+
+
+def test_yaml_scalars_are_shown_as_written(tmp_path: Path) -> None:
+    path = tmp_path / "graticule.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """\
+            dimensions:
+              a: { values: [x, y, z, w] }
+            keys:
+              k:
+                - { when: { a: x }, value: 2024-01-31 }
+                - { when: { a: y }, value: !!binary aGVsbG8= }
+                - { when: { a: z }, value: .inf }
+                - { when: { a: w }, value: -.inf }
+            """
+        ),
+        encoding="utf-8",
+    )
+    g = Graticule.load(path)
+    shown = [str(g.explain("k", a=a)).splitlines()[1] for a in ("x", "y", "z", "w")]
+    assert shown == ["  = 2024-01-31", "  = !!binary aGVsbG8=", "  = .inf", "  = -.inf"]
+
+
+def test_three_tied_rules_are_listed_with_commas() -> None:
+    doc: dict[str, Any] = {
+        "dimensions": {d: {"values": ["x"]} for d in "abc"},
+        "keys": {"k": [{"when": {}, "value": 0}, *({"when": {d: "x"}, "value": d} for d in "abc")]},
+    }
+    text = str(Graticule.from_dict(doc).explain("k", a="x", b="x", c="x"))
+    assert "  ambiguous: 3 rules tie for most specific\n" in text
+    assert "(less specific than {a: x}, {b: x} and {c: x})" in text
+
+
+def test_wide_characters_keep_columns_aligned() -> None:
+    doc = {
+        "dimensions": {"loc": {"values": ["東京", "nyc"]}},
+        "keys": {
+            "k": [{"when": {"loc": "東京"}, "value": 1}, {"when": {"loc": "nyc"}, "value": 2}]
+        },
+    }
+    lines = str(Graticule.from_dict(doc).explain("k", loc="nyc")).splitlines()
+    assert lines[-2:] == [
+        "  WON      {loc: nyc}",
+        "  NO MATCH {loc: 東京}   (loc is nyc)",  # the when is 12 columns wide
+    ]
 
 
 def test_literal_value_is_shown_unwrapped_not_as_a_ref() -> None:
@@ -201,7 +261,7 @@ def test_literal_value_is_shown_unwrapped_not_as_a_ref() -> None:
 
 def test_structure_of_a_won_lookup(design: Graticule) -> None:
     explanation = design.explain("db.host", component="worker", connection="pooler")
-    onprem, cloud, pooler = design._schema.keys["db.host"]
+    onprem, cloud, pooler = load_schema("graticule.yaml").keys["db.host"]
     assert explanation.key == "db.host"
     assert dict(explanation.cell) == {**PROD_CLOUD, "connection": "pooler", "component": "worker"}
     assert list(explanation.cell) == ["env", "site", "connection", "component"]
@@ -249,22 +309,52 @@ def every_cell(g: Graticule) -> list[dict[str, str]]:
     ]
 
 
+def schema_for(doc: str) -> Schema:
+    return parse_schema(OVERLAP) if doc == "overlap" else load_schema(FIXTURE)
+
+
+def expected_explanation(schema: Schema, key: str, cell: dict[str, str]) -> Explanation:
+    """Explain a lookup from first principles, independently of the engine (DESIGN.md §5)."""
+    rules = schema.keys[key]
+    pairs = {id(rule): set(rule.when.items()) for rule in rules}
+    matching = [rule for rule in rules if pairs[id(rule)] <= set(cell.items())]
+    maximal = [r for r in matching if not any(pairs[id(r)] < pairs[id(o)] for o in matching)]
+    beaten = [
+        BeatenRule(r, tuple(m for m in maximal if pairs[id(r)] < pairs[id(m)]))
+        for r in matching
+        if r not in maximal
+    ]
+    unmatched = [
+        UnmatchedRule(r, tuple(d for d, v in r.when.items() if cell[d] != v))
+        for r in rules
+        if r not in matching
+    ]
+    return Explanation(key, cell, tuple(maximal), tuple(beaten), tuple(unmatched))
+
+
 @pytest.mark.parametrize("doc", ["overlap", "design"])
-def test_explain_agrees_with_resolve_everywhere(doc: str) -> None:
-    g = Graticule.from_dict(OVERLAP) if doc == "overlap" else Graticule.load(FIXTURE)
+def test_explain_agrees_with_first_principles_everywhere(doc: str) -> None:
+    schema = schema_for(doc)
+    g = Graticule(schema)
     for key in g.keys:
         for cell in every_cell(g):
             explanation = g.explain(key, **cell)
-            # Every rule appears exactly once across the three groups.
-            seen = [
-                *explanation.maximal,
-                *(b.rule for b in explanation.beaten),
-                *(u.rule for u in explanation.unmatched),
-            ]
-            assert sorted(map(repr, seen)) == sorted(map(repr, g._schema.keys[key]))
-            for unmatched in explanation.unmatched:
-                assert unmatched.dimensions
-                assert all(unmatched.rule.when[d] != cell[d] for d in unmatched.dimensions)
+            expected = expected_explanation(schema, key, cell)
+            assert explanation == expected
+            # Rules compare without their sources, so check those separately.
+            assert [r.source for r in explanation.maximal] == [r.source for r in expected.maximal]
+            # Every rule appears exactly once across the three groups, in document order.
+            assert len(explanation.maximal) + len(explanation.beaten) + len(
+                explanation.unmatched
+            ) == len(schema.keys[key])
+
+
+@pytest.mark.parametrize("doc", ["overlap", "design"])
+def test_explain_agrees_with_resolve_everywhere(doc: str) -> None:
+    g = Graticule(schema_for(doc))
+    for key in g.keys:
+        for cell in every_cell(g):
+            explanation = g.explain(key, **cell)
             try:
                 value = g.resolve(key, **cell)
             except UndefinedError:
@@ -334,7 +424,11 @@ def test_query_is_validated_as_resolve_validates_it(
 
 
 def test_no_resolver_is_ever_called(design: Graticule) -> None:
-    # ExplodingResolver fails the test from resolve() or validate(), whichever is called.
+    # ExplodingResolver fails the test from resolve() or validate(), whichever is called. First
+    # show it is reachable: resolve() of the same key does call it.
+    with pytest.raises(ResolverError) as excinfo:
+        design.resolve("db.password", component="manager", connection="direct")
+    assert isinstance(excinfo.value.__cause__, AssertionError)
     for component, connection in itertools.product(
         ["worker", "manager", "migrator"], ["pooler", "direct"]
     ):
@@ -382,3 +476,62 @@ def test_explanation_can_be_built_directly() -> None:
     explanation = Explanation("k", {"a": "x"}, [rule], [], [])  # type: ignore[arg-type]
     assert explanation.maximal == (rule,)
     assert str(explanation) == 'k @ {a: x}\n  = "v"\n\n  WON      {a: x}'
+
+
+AX = Rule("k", {"a": "x"}, 1)
+BX = Rule("k", {"b": "x"}, 2)
+ABX = Rule("k", {"a": "x", "b": "x"}, 3)
+DEFAULT = Rule("k", {}, 0)
+CELL = {"a": "x", "b": "x"}
+
+
+@pytest.mark.parametrize(
+    ("cell", "maximal", "beaten", "unmatched", "problem"),
+    [
+        (CELL, [Rule("j", {}, 0)], [], [], "is for key 'j'"),
+        ({"b": "y"}, [], [], [UnmatchedRule(AX, ("a",))], "not in the cell"),
+        (CELL, [AX, AX], [], [], "more than once"),
+        ({"a": "y", "b": "x"}, [AX], [], [], "maximal rule {a: x} does not match"),
+        (CELL, [AX, ABX], [], [], "is dominated by another maximal rule"),
+        (CELL, [ABX], [BeatenRule(DEFAULT, ())], [], "must list the maximal rules"),
+        (CELL, [AX, BX], [BeatenRule(DEFAULT, (AX,))], [], "must list the maximal rules"),
+        (CELL, [ABX], [BeatenRule(AX, (BX,))], [], "must list the maximal rules"),
+        ({"a": "y", "b": "x"}, [], [BeatenRule(AX, ())], [], "beaten rule {a: x} does not"),
+        (CELL, [], [], [UnmatchedRule(AX, ())], "must list the dimensions"),
+        ({"a": "y", "b": "y"}, [], [], [UnmatchedRule(ABX, ("a",))], "must list the dimensions"),
+    ],
+)
+def test_inconsistent_explanation_is_rejected(
+    cell: dict[str, str],
+    maximal: list[Rule],
+    beaten: list[BeatenRule],
+    unmatched: list[UnmatchedRule],
+    problem: str,
+) -> None:
+    with pytest.raises(ValueError, match="inconsistent Explanation") as excinfo:
+        Explanation("k", cell, tuple(maximal), tuple(beaten), tuple(unmatched))
+    assert problem in str(excinfo.value)
+
+
+def test_explanation_reports_every_inconsistency_at_once() -> None:
+    with pytest.raises(ValueError) as excinfo:
+        Explanation("k", CELL, (AX, ABX), (), (UnmatchedRule(BX, ()),))
+    assert str(excinfo.value).count(";") == 1
+
+
+class SubExplanation(Explanation):
+    pass
+
+
+def test_subclass_pickles_as_itself() -> None:
+    explanation = Graticule.from_dict(OVERLAP).explain("k", **OVERLAP_CELL)
+    sub = SubExplanation(
+        explanation.key,
+        explanation.cell,
+        explanation.maximal,
+        explanation.beaten,
+        explanation.unmatched,
+    )
+    clone = pickle.loads(pickle.dumps(sub))
+    assert type(clone) is SubExplanation
+    assert clone == sub
