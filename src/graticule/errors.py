@@ -113,10 +113,7 @@ class AmbiguityError(GraticuleError):
         self.key = key
         self.cell = MappingProxyType(dict(cell))
         self.rules = tuple(rules)
-        # The union of the competing `when`s is consistent (they all agree with the cell) and
-        # strictly contains each of them, so a rule with that `when` dominates every one.
-        union = {name: value for rule in self.rules for name, value in rule.when.items()}
-        intersection = {name: self.cell[name] for name in self.cell if name in union}
+        deciding = deciding_when(self.cell, self.rules)
         lines = [
             f"{key} @ {format_assignment(self.cell)}: "
             f"{len(self.rules)} rules match and none is more specific than the others:"
@@ -124,7 +121,7 @@ class AmbiguityError(GraticuleError):
         for rule in self.rules:
             where = f"  ({rule.source})" if rule.source is not None else ""
             lines.append(f"  {format_assignment(rule.when)}{where}")
-        lines.append(f"add a rule for {format_assignment(intersection)} to decide")
+        lines.append(f"add a rule for {format_assignment(deciding)} to decide")
         super().__init__("\n".join(lines))
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -258,3 +255,14 @@ class DuplicateSchemeError(GraticuleError, ValueError):
 def format_assignment(assignment: Mapping[str, str]) -> str:
     """Format a cell or a ``when`` as ``{env: production, site: cloud}``."""
     return "{" + ", ".join(f"{name}: {value}" for name, value in assignment.items()) + "}"
+
+
+def deciding_when(cell: Mapping[str, str], rules: Iterable[Rule]) -> dict[str, str]:
+    """The ``when`` of a rule that would dominate every one of ``rules``, tied at ``cell``.
+
+    The union of the tied ``when``s is consistent (they all agree with the cell) and strictly
+    contains each of them, so a rule with that ``when`` dominates every one. It is given in the
+    cell's dimension order.
+    """
+    constrained = {name for rule in rules for name in rule.when}
+    return {name: value for name, value in cell.items() if name in constrained}

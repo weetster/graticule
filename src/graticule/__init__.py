@@ -20,6 +20,7 @@ from graticule.errors import (
     UnknownKeyError,
     UnknownSchemeError,
 )
+from graticule.explain import BeatenRule, Explanation, Outcome, UnmatchedRule
 from graticule.model import Dimension, Ref, Rule, Schema, SourceLocation
 from graticule.resolvers import Query, Resolver, Secret
 from graticule.schema import parse_schema
@@ -32,11 +33,14 @@ except PackageNotFoundError:  # pragma: no cover - only when running from an uni
 __all__ = [
     "AmbientOverrideError",
     "AmbiguityError",
+    "BeatenRule",
     "Dimension",
     "DuplicateSchemeError",
+    "Explanation",
     "Graticule",
     "GraticuleError",
     "IncompleteQueryError",
+    "Outcome",
     "Query",
     "RebindError",
     "Ref",
@@ -53,6 +57,7 @@ __all__ = [
     "UnknownDimensionError",
     "UnknownKeyError",
     "UnknownSchemeError",
+    "UnmatchedRule",
     "__version__",
     "ambient_from_env",
     "parse_schema",

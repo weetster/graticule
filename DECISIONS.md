@@ -437,6 +437,41 @@ whose `repr` is masked. Traceback tools that capture locals (Sentry, rich) would
 it. The resolver's own frames and `repr` are outside Graticule's control, so DESIGN.md §8 asks
 resolver authors not to show fetched data in a `repr`.
 
+## Explaining
+
+### D30. `explain()` reports ambiguity and gaps instead of raising, and aligns by a fixed gap
+
+*Decided in #7.*
+
+`explain()` validates the query exactly as `resolve()` does, so a bad query raises the same error
+with the same message. An ambiguous or undefined cell, though, is the thing a user most needs
+explained, so it returns an `Explanation` whose `outcome` says so rather than raising
+`AmbiguityError` or `UndefinedError`. `outcome` and `winner` are derived from `maximal` (the
+winner alone, or every tied rule) rather than stored. `Explanation` is public and can be built
+directly, so its constructor checks that the parts agree with each other and with the cell (each
+rule matches or not as its group says, `by` and `dimensions` are exactly what the cell implies, no
+rule appears twice) and raises `ValueError` listing every disagreement. It cannot know a key's
+full rule set, so it does not check that every rule is present.
+
+For an ambiguous cell the tied rules are labelled `TIED` and shown with their values, since equal
+values still tie (D11) and seeing them is the quickest way to tell a harmless overlap from a real
+one. A beaten rule records the maximal rules that dominate it (`by`); with a winner that is just
+the winner, but in an ambiguous cell a rule can be beaten by only some of the tied rules.
+
+The text format follows DESIGN.md §9 with one change: columns are separated by a fixed three
+spaces, the gap the example already used before the note. The example had six spaces after the
+`when` column, which no general rule reproduces, so the example was updated to match. The source
+column is left out when no rule has a source. Column widths count terminal columns, so wide East
+Asian characters in a dimension value keep the columns aligned. Values are shown in YAML flow
+style as an author would have written them: strings double-quoted, `true`, `null`, `.inf`, dates in
+ISO format, bytes as `!!binary` base64, and a reference as `ref scheme:path`. Only values a
+hand-built schema can hold fall back to `repr`. The ambiguous header says how many rules tie
+("2 rules tie for most specific") rather than how many match, since the beaten rules are listed
+right below it. Its suggested `when` comes from the same helper as `AmbiguityError`'s, so the two
+cannot drift apart. An explanation holds copies of the rules, like `AmbiguityError` (D1); its
+fields are fixed, but a list or mapping value inside a rule is not frozen, and equality ignores
+rules' sources, as `Rule`'s does.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO
