@@ -294,7 +294,7 @@ report.ok               # bool: no errors (dead rules are only warnings)
 report.scope            # the fixed coordinates: ambient, bound and the slice
 report.gaps             # Gap(key, cell)                 no rule matches
 report.ambiguities      # Ambiguity(key, cell, rules)    several maximal rules
-report.dead_rules       # DeadRule(key, rule)            matches but never wins or ties
+report.dead_rules       # DeadRule(key, rule)            never wins or ties anywhere
 report.unknown_schemes  # UnknownScheme(key, rule, scheme)  no resolver registered
 report.invalid_refs     # InvalidRef(key, rule, error)   resolver.validate() rejected it
 ```
@@ -304,10 +304,11 @@ report.invalid_refs     # InvalidRef(key, rule, error)   resolver.validate() rej
   slice; the slice is validated as `bind()` validates its arguments, so it cannot set an ambient or
   already bound dimension.
 - `check()` never calls `Resolver.resolve()` and needs no credentials, so it runs in CI.
-- A rule is **dead** when it matches at least one cell in scope but is not maximal in any of them.
-  A rule that only ties is not dead (the tie is reported as an ambiguity), and a rule that matches
-  no cell in scope, such as a staging rule on a production engine, is outside the scope rather
-  than dead.
+- Gaps, ambiguities and references are checked within the scope. Dead rules are not: a rule is
+  **dead** when it is not maximal in any cell of the whole space, so deleting it would change no
+  lookup, and every check reports the same dead rules. A default overridden for production is
+  not dead on a production engine, since staging still selects it. A rule that only ties is not
+  dead either; the tie is reported as an ambiguity.
 - References are checked only in rules that can be selected somewhere in scope (maximal in at
   least one cell): each must have a registered resolver, and the resolver's `validate()`, if it
   has one, is called once per rule. `error` is the exception's type and message as text, e.g.
@@ -315,7 +316,7 @@ report.invalid_refs     # InvalidRef(key, rule, error)   resolver.validate() rej
   propagates.
 - Findings are immutable and ordered by key (document order), then by cell (schema order of
   dimensions and values) or by rule (document order). Their rules are copies, like an
-  `Explanation`'s. `report.errors` and `report.warnings` list every error and every warning, and
+  `Explanation`'s, and a rule in several findings is the same copy. `report.errors` and `report.warnings` list every error and every warning, and
   `str(report)` is a text report, one finding per line.
 - Reports collapse repetitive results (e.g. a gap across every `component` value is reported once as a
   region, not once per cell).

@@ -255,16 +255,16 @@ class Graticule:
 
         The scope is every cell consistent with the engine's fixed coordinates and ``slice``: the
         whole space on an unbound engine. ``slice`` is validated as :meth:`bind` validates it, so
-        it cannot set an ambient or bound dimension. No resolver's ``resolve`` is called; each
-        reference a rule in scope can select is checked against the registered schemes and, if
-        its resolver has one, the resolver's ``validate``.
+        it cannot set an ambient or bound dimension. Gaps and ambiguities are found in scope, and
+        each reference a rule can select in scope is checked against the registered schemes and,
+        if its resolver has one, the resolver's ``validate``. No resolver's ``resolve`` is called.
+        Dead rules do not depend on the scope: a rule is dead only if it is selected nowhere in
+        the whole space, so that every dead rule reported can be deleted.
         """
         self._check_coordinates("check: ", slice)
         given = {**self._fixed, **slice}
         dimensions = self._schema.dimensions
         scope = {name: given[name] for name in dimensions if name in given}
-        axes = [(given[n],) if n in given else d.values for n, d in dimensions.items()]
-        cells = [dict(zip(dimensions, values, strict=True)) for values in itertools.product(*axes)]
 
         copies: dict[int, Rule] = {}
 
@@ -279,23 +279,24 @@ class Graticule:
         unknown: list[UnknownScheme] = []
         invalid: list[InvalidRef] = []
         for key, rules in self._rules.items():
-            matched: set[int] = set()
+            # Rules maximal in some cell of the whole space, and in some cell in scope.
+            alive: set[int] = set()
             selectable: set[int] = set()
-            for cell in cells:
-                matching, maximal = _maximal(rules, cell)
-                matched.update(id(rule) for rule, _ in matching)
+            for values in itertools.product(*(d.values for d in dimensions.values())):
+                cell = dict(zip(dimensions, values, strict=True))
+                maximal = _maximal(rules, cell)[1]
+                alive.update(id(rule) for rule, _ in maximal)
+                if any(cell[name] != value for name, value in scope.items()):
+                    continue
                 selectable.update(id(rule) for rule, _ in maximal)
                 if not maximal:
                     gaps.append(Gap(key, cell))
                 elif len(maximal) > 1:
                     ambiguities.append(Ambiguity(key, cell, tuple(copy_of(r) for r, _ in maximal)))
             for rule, _ in rules:
-                if id(rule) not in selectable:
-                    # A rule that matches nothing in scope is outside it, not dead.
-                    if id(rule) in matched:
-                        dead.append(DeadRule(key, copy_of(rule)))
-                    continue
-                if not isinstance(rule.value, Ref):
+                if id(rule) not in alive:
+                    dead.append(DeadRule(key, copy_of(rule)))
+                if id(rule) not in selectable or not isinstance(rule.value, Ref):
                     continue
                 entry = self._resolvers.get(rule.value.scheme)
                 if entry is None:
@@ -503,7 +504,12 @@ def _type_name(exc: BaseException) -> str:
 
 
 def _describe_error(exc: Exception) -> str:
-    message = str(exc)
+    """Name an exception's type and give its message, or only its type if it has none or its
+    ``__str__`` itself fails."""
+    try:
+        message = str(exc)
+    except Exception:
+        message = ""
     return f"{_type_name(exc)}: {message}" if message else _type_name(exc)
 
 

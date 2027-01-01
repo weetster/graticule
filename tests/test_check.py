@@ -26,6 +26,7 @@ from graticule import (
     UnknownDimensionError,
     UnknownScheme,
     UnknownSchemeError,
+    parse_schema,
 )
 from graticule.resolvers import Query
 
@@ -52,19 +53,26 @@ def ref(text: str) -> dict[str, str]:
     return {"ref": text}
 
 
+class ResolveCalled(BaseException):
+    """Raised by a test resolver's ``resolve``. Not an ``Exception``, so nothing swallows it."""
+
+
 class NoResolveResolver:
-    """A ``vault`` resolver that accepts every reference and fails the test if ``resolve`` runs."""
+    """A ``vault`` resolver that records what it validates and fails the test if ``resolve``
+    runs: it records the call and raises :class:`ResolveCalled`."""
 
     scheme = "vault"
 
     def __init__(self) -> None:
         self.validated: list[Ref] = []
+        self.resolved: list[Ref] = []
 
     def validate(self, ref: Ref) -> None:
         self.validated.append(ref)
 
     def resolve(self, ref: Ref, query: Query) -> Any:
-        raise AssertionError("check() called resolve()")
+        self.resolved.append(ref)
+        raise ResolveCalled
 
 
 class RejectingResolver:
@@ -194,13 +202,10 @@ def test_deciding_rule_fixes_the_ambiguity() -> None:
     fixed["keys"]["k"].append(rule("b", env="production", site="cloud", connection="pooler"))
     g = Graticule.from_dict(fixed)
     assert g.check() == CheckReport({})
-    # In the cell where they tied, the formerly tied rules are now beaten.
-    dead = g.check(env="production", site="cloud", connection="pooler").dead_rules
-    assert [dict(d.rule.when) for d in dead] == [
-        {},
-        {"env": "production", "connection": "pooler"},
-        {"site": "cloud", "connection": "pooler"},
-    ]
+    # In the cell where they tied, the formerly tied rules are now beaten, but each still wins
+    # elsewhere, so none is dead.
+    tied_cell = {"env": "production", "site": "cloud", "connection": "pooler"}
+    assert g.check(**tied_cell) == CheckReport(tied_cell)
 
 
 # -- dead rules --------------------------------------------------------------------------------
@@ -225,11 +230,13 @@ def test_dead_rule_is_a_warning() -> None:
     assert str(report) == textwrap.dedent(
         """\
         check @ {}: 1 warning
-          DEAD RULE   k {connection: pooler}: never selected; more specific rules cover it"""
+          DEAD RULE   k {connection: pooler}: never selected; more specific rules cover it everywhere"""  # noqa: E501
     )
 
 
-def test_rule_dead_only_within_a_slice() -> None:
+def test_rule_beaten_only_within_a_slice_is_not_dead() -> None:
+    # {connection: pooler} loses to {site: cloud, connection: pooler} in the cloud, but still
+    # wins on-premises, so it cannot be deleted.
     g = Graticule.from_dict(
         doc(
             k=[
@@ -239,12 +246,33 @@ def test_rule_dead_only_within_a_slice() -> None:
             ]
         )
     )
-    assert g.check().dead_rules == ()
-    assert g.check(site="onprem").dead_rules == ()
-    (dead,) = g.check(site="cloud").dead_rules
-    assert dead.rule.when == {"connection": "pooler"}
-    # A bound view has the same scope as the slice.
+    assert g.check(site="cloud") == CheckReport({"site": "cloud"})
     assert g.bind(site="cloud").check() == g.check(site="cloud")
+
+
+def test_default_with_an_ambient_override_is_not_dead() -> None:
+    data = doc(k=[rule("debug"), rule("info", env="production")])
+    assert Graticule.from_dict(data, ambient={"env": "production"}).check().ok
+    assert Graticule.from_dict(data, ambient={"env": "production"}).check().dead_rules == ()
+
+
+def test_dead_rule_is_reported_whatever_the_scope() -> None:
+    # {env: staging} is beaten everywhere by the two staging rules below it. A production check
+    # never reaches it, but it can still be deleted, so every check reports it.
+    g = Graticule.from_dict(
+        doc(
+            k=[
+                rule(0),
+                rule(1, env="staging"),
+                rule(2, env="staging", site="onprem"),
+                rule(3, env="staging", site="cloud"),
+            ]
+        )
+    )
+    expected = (DeadRule("k", Rule("k", {"env": "staging"}, 1)),)
+    assert g.check().dead_rules == expected
+    assert g.check(env="production").dead_rules == expected
+    assert g.check(env="staging", site="cloud").dead_rules == expected
 
 
 def test_rule_outside_the_scope_is_not_dead() -> None:
@@ -254,11 +282,22 @@ def test_rule_outside_the_scope_is_not_dead() -> None:
 
 
 def test_tied_rule_is_not_dead() -> None:
-    # Within the slice the two rules tie in every cell and never win, but they are not dead.
-    g = Graticule.from_dict(doc(k=[rule(1, env="production"), rule(2, site="cloud"), rule(0)]))
-    report = g.check(env="production", site="cloud")
+    # {env: production} and {site: cloud} tie at production/cloud and are beaten everywhere
+    # else they match. They never win, but tied is not dead: the tie is the problem reported.
+    g = Graticule.from_dict(
+        doc(
+            k=[
+                rule(0),
+                rule(1, env="production"),
+                rule(2, site="cloud"),
+                rule(3, env="production", site="onprem"),
+                rule(4, env="staging", site="cloud"),
+            ]
+        )
+    )
+    report = g.check()
     assert len(report.ambiguities) == 2
-    assert [dict(d.rule.when) for d in report.dead_rules] == [{}]
+    assert report.dead_rules == ()
 
 
 # -- references --------------------------------------------------------------------------------
@@ -328,23 +367,39 @@ def test_validate_runs_once_per_selectable_rule() -> None:
     assert [r.path for r in resolver.validated] == ["default", "cloud", "staging"]
 
 
+DEAD_AND_OUT_OF_SCOPE_REFS = doc(
+    k=[
+        rule("plain"),
+        rule(ref("SCHEME:beaten"), site="cloud"),
+        rule("x", site="cloud", connection="pooler"),
+        rule("y", site="cloud", connection="direct"),
+        rule(ref("SCHEME:staging"), env="staging", site="onprem"),
+    ]
+)
+
+
 def test_refs_in_dead_or_out_of_scope_rules_are_not_checked() -> None:
-    g = Graticule.from_dict(
-        doc(
-            k=[
-                rule("plain"),
-                rule(ref("nowhere:beaten"), site="cloud"),
-                rule("x", site="cloud", connection="pooler"),
-                rule("y", site="cloud", connection="direct"),
-                rule(ref("nowhere:staging"), env="staging", site="onprem"),
-            ]
-        ),
-        ambient={"env": "production"},
-    )
-    report = g.check()
+    data = copy.deepcopy(DEAD_AND_OUT_OF_SCOPE_REFS)
+    for r in data["keys"]["k"]:
+        if isinstance(r["value"], dict):
+            r["value"]["ref"] = r["value"]["ref"].replace("SCHEME", "nowhere")
+    report = Graticule.from_dict(data, ambient={"env": "production"}).check()
     assert report.ok
     assert report.unknown_schemes == ()
     assert [r.rule.value for r in report.dead_rules] == [Ref("nowhere", "beaten")]
+
+
+def test_validate_is_not_called_for_dead_or_out_of_scope_rules() -> None:
+    data = copy.deepcopy(DEAD_AND_OUT_OF_SCOPE_REFS)
+    for r in data["keys"]["k"]:
+        if isinstance(r["value"], dict):
+            r["value"]["ref"] = r["value"]["ref"].replace("SCHEME", "vault")
+    resolver = NoResolveResolver()
+    Graticule.from_dict(data, ambient={"env": "production"}, resolvers=[resolver]).check()
+    assert resolver.validated == []
+    # On the unbound engine the staging ref can be selected, so it is validated.
+    Graticule.from_dict(data, resolvers=[resolver]).check()
+    assert [str(r) for r in resolver.validated] == ["vault:staging"]
 
 
 def test_unknown_scheme_is_reported_even_with_other_resolvers() -> None:
@@ -357,11 +412,45 @@ def test_unknown_scheme_is_reported_even_with_other_resolvers() -> None:
     )
 
 
-def test_resolve_raising_proves_it_is_never_called(design: Path) -> None:
-    # NoResolveResolver.resolve raises AssertionError, which check() would not swallow.
-    g = Graticule.load(design, resolvers=[NoResolveResolver()])
+def test_resolve_is_never_called(design: Path) -> None:
+    # NoResolveResolver.resolve records the call and raises a BaseException, which no
+    # `except Exception` can swallow.
+    resolver = NoResolveResolver()
+    g = Graticule.load(design, resolvers=[resolver])
     assert g.check().ok
     assert g.check(env="staging", component="migrator").ok
+    assert resolver.resolved == []
+    with pytest.raises(ResolveCalled):  # the resolver itself does fail when called
+        g.resolve(
+            "db.password", env="staging", site="cloud", connection="direct", component="worker"
+        )
+
+
+def test_invalid_ref_whose_message_cannot_be_built_names_the_type() -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no message")
+
+    class Picky(NoResolveResolver):
+        def validate(self, ref: Ref) -> None:
+            raise Unprintable
+
+    report = Graticule.from_dict(doc(k=[rule(ref("vault:x"))]), resolvers=[Picky()]).check()
+    assert [i.error for i in report.invalid_refs] == [
+        f"{__name__}.test_invalid_ref_whose_message_cannot_be_built_names_the_type.<locals>.Unprintable"
+    ]
+
+
+def test_invalid_ref_message_stays_on_one_line() -> None:
+    class Picky(NoResolveResolver):
+        def validate(self, ref: Ref) -> None:
+            raise ValueError("first line\r\nsecond line")
+
+    report = Graticule.from_dict(doc(k=[rule(ref("vault:x"))]), resolvers=[Picky()]).check()
+    (invalid,) = report.invalid_refs
+    assert invalid.error == "ValueError: first line\r\nsecond line"
+    assert str(invalid) == "k {}: ref vault:x rejected: ValueError: first line\\r\\nsecond line"
+    assert len(str(report).splitlines()) == 2
 
 
 def test_validate_raising_a_base_exception_propagates() -> None:
@@ -458,6 +547,30 @@ def test_check_agrees_with_resolve_everywhere() -> None:
     assert seen_unknown == unknown != set()
 
 
+@pytest.mark.parametrize("scope", [{}, {"env": "production"}, {"env": "staging", "site": "cloud"}])
+def test_dead_rules_agree_with_explain_over_the_whole_space(scope: dict[str, str]) -> None:
+    # A rule is dead exactly when explain() never lists it as maximal, in any cell.
+    schema = parse_schema(
+        doc(
+            a=list(OVERLAP["keys"]["k"]),
+            b=[rule(0), rule(1, connection="pooler"), rule(2, site="onprem", connection="pooler")],
+            c=[rule(0), rule(1, env="staging"), rule(2, env="staging", site="onprem")],
+            d=[
+                rule(0, env="production"),
+                rule(1, env="staging"),
+                rule(2),
+                rule(3, env="production", site="cloud"),
+            ],
+        )
+    )
+    g = Graticule(schema)
+    expected: list[DeadRule] = []
+    for key, rules in schema.keys.items():
+        maximal = [r for c in every_cell(g) for r in g.explain(key, **c).maximal]
+        expected.extend(DeadRule(key, r) for r in rules if r not in maximal)
+    assert g.check(**scope).dead_rules == tuple(expected) != ()
+
+
 # -- the report --------------------------------------------------------------------------------
 
 
@@ -507,6 +620,7 @@ def test_report_text_lists_errors_then_warnings() -> None:
             k=[rule(1, site="cloud"), rule(2, env="staging", site="onprem")],
             a=[rule(1, env="production"), rule(2, connection="pooler", site="onprem"), rule(0)],
             j=[rule(ref("vault:bad")), rule(ref("aws:x"), site="cloud")],
+            d=[rule(0, env="production"), rule(1, env="staging"), rule(2)],
         ),
         resolvers=[RejectingResolver()],
     )
@@ -518,7 +632,7 @@ def test_report_text_lists_errors_then_warnings() -> None:
           AMBIGUOUS   a @ {env: production, site: onprem, connection: pooler}: 2 rules tie ({env: production}, {connection: pooler, site: onprem}); add a rule for {env: production, site: onprem, connection: pooler} to decide
           NO RESOLVER j {site: cloud}: no resolver for scheme 'aws'
           INVALID REF j {}: ref vault:bad rejected: ValueError: vault refs must be 'path#field'
-          DEAD RULE   a {}: never selected; more specific rules cover it"""  # noqa: E501
+          DEAD RULE   d {}: never selected; more specific rules cover it everywhere"""  # noqa: E501
     )
 
 
@@ -526,7 +640,7 @@ def test_report_text_lists_errors_then_warnings() -> None:
 
 
 def test_checks_a_realistic_space_quickly() -> None:
-    # 2048 cells x 30 keys x 10 rules: about 0.3 s on a laptop. The bound is loose so that slow
+    # 2048 cells x 30 keys x 10 rules: about 1 s on a laptop. The bound is loose so that slow
     # CI runners pass; a quadratic blow-up in cells or keys would still fail it.
     dimensions = {
         f"d{i}": {"values": [f"v{j}" for j in range(n)]}

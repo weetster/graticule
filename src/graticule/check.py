@@ -61,14 +61,16 @@ class Ambiguity:
 
 @dataclass(frozen=True, slots=True)
 class DeadRule:
-    """``rule`` matches some cell in scope but never wins or ties in any of them: a more specific
-    rule beats it everywhere it matches."""
+    """``rule`` never wins or ties in any cell of the whole space: more specific rules beat it
+    everywhere it matches, so deleting it changes no lookup. Dead rules do not depend on the
+    scope of the check."""
 
     key: str
     rule: Rule
 
     def __str__(self) -> str:
-        return f"{self.key} {_where(self.rule)}: never selected; more specific rules cover it"
+        where = _where(self.rule)
+        return f"{self.key} {where}: never selected; more specific rules cover it everywhere"
 
     __hash__ = None  # type: ignore[assignment]
 
@@ -91,7 +93,8 @@ class UnknownScheme:
 @dataclass(frozen=True, slots=True)
 class InvalidRef:
     """``rule`` can be selected, and the resolver for its reference's scheme rejected the
-    reference in ``validate()``. ``error`` names the exception's type and gives its message."""
+    reference in ``validate()``. ``error`` names the exception's type and gives its message, as
+    the resolver wrote it; ``str()`` escapes line breaks so that the finding stays on one line."""
 
     key: str
     rule: Rule
@@ -100,7 +103,8 @@ class InvalidRef:
     def __str__(self) -> str:
         ref = self.rule.value
         what = f"ref {ref}" if isinstance(ref, Ref) else "ref"
-        return f"{self.key} {_where(self.rule)}: {what} rejected: {self.error}"
+        error = self.error.replace("\r", "\\r").replace("\n", "\\n")
+        return f"{self.key} {_where(self.rule)}: {what} rejected: {error}"
 
     __hash__ = None  # type: ignore[assignment]
 
@@ -114,9 +118,12 @@ class CheckReport:
     Each list of findings is ordered by key, in document order, then by cell, in the order of the
     schema's dimensions and values, or by rule, in document order.
 
-    Gaps, ambiguities, unknown schemes and invalid references are errors; dead rules are warnings,
-    so ``ok`` is true when only dead rules were found. Rules are copies, like those an
-    :class:`Explanation` holds, and references are shown as written, never dereferenced.
+    Gaps, ambiguities, unknown schemes and invalid references are errors, found within the scope;
+    dead rules are warnings, found over the whole space, so ``ok`` is true when only dead rules
+    were found. Rules are copies, like those an :class:`Explanation` holds, and a rule that
+    appears in several findings is the same copy in each. References are shown as written, never
+    dereferenced. The findings are not checked against each other when a report is built
+    directly.
     """
 
     scope: Mapping[str, str]
