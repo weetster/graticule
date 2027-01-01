@@ -472,6 +472,53 @@ cannot drift apart. An explanation holds copies of the rules, like `AmbiguityErr
 fields are fixed, but a list or mapping value inside a rule is not frozen, and equality ignores
 rules' sources, as `Rule`'s does.
 
+## Checking
+
+### D31. What counts as dead, and which references `check()` examines
+
+*Decided in #8.*
+
+DESIGN.md §7 defined a dead rule as one that "never wins in any cell", and issue #8 asked for a
+rule that is "only dead within a slice" to be reported. Both were narrowed.
+
+A dead rule is one that is never *maximal* in any cell of the **whole space**, whatever the scope
+of the check. The first version counted only cells in scope, and review of the branch showed the
+cost: with a default and an `env: production` override, every check of a production engine
+warned that the default was dead, though staging selects it and it cannot be deleted. That is the
+most common layout, so the warning would have been noise on every production CI run. With the
+whole space, a dead rule always means "delete me and no lookup changes", and the check reports the
+same dead rules from every scope (including rules that match nothing in scope, which can be deleted
+as well). Rules beaten everywhere in one slice are no longer reported; if that proves useful it
+can come back as a separate, explicitly scoped finding. Scanning the whole space costs at most
+the unbound check's time, which §7 already accepts.
+
+A rule that only ties is not dead either. It never wins, but it is one of the rules the author
+meant, and the fix (a rule for the intersection) is the one the ambiguity already suggests.
+
+References are checked only in rules that are maximal somewhere **in scope**: the rules a lookup
+in scope can select, counting those that tie, since one of them will win once the tie is settled.
+Checking every rule would make a production check fail over a staging-only scheme whose resolver
+the production process doesn't register, and would let a dead rule (a warning) make `ok` false.
+`validate()` runs once per rule, not once per cell, since it sees only the reference. It is read
+at registration with the other optional members (D26) and kept on `Registered`.
+
+`InvalidRef.error` is text (the exception's type and message), not the exception object. An
+exception holds its traceback, and through it the frames and locals of the resolver, which a
+report that is kept, compared or pickled should not carry. `validate()` is static and sees only
+the reference, so its message, unlike `resolve()`'s (D28), cannot quote fetched data and is shown.
+It is stored as written; `str()` escapes line breaks so that each finding stays on one line. If
+the message itself cannot be built, only the type is given. Only `Exception` is caught, as in
+`resolve()`.
+
+Findings are small frozen dataclasses (`Gap`, `Ambiguity`, `DeadRule`, `UnknownScheme`,
+`InvalidRef`) rather than the plain tuples §7 sketched, so they can be read by name, carry their
+own `str()`, and can change shape when results are collapsed into regions (#9) without breaking
+positional unpacking. Unlike `Explanation` (D30), a report or finding built directly is not
+checked for consistency: a finding describes a whole-space search it cannot repeat, so there is
+little it could check beyond shape. The slice is validated by the same code as `bind()`, with a
+`check:` prefix in messages, and the report records the resulting `scope`. The check is brute
+force as §7 says: about 1 s for 2,048 cells × 30 keys × 10 rules.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO

@@ -47,3 +47,8 @@ All notable changes to this project are documented here. The format is based on
   instead of raised, and references are shown as written, never resolved. It returns an
   immutable `Explanation` (with `Outcome`, `BeatenRule` and `UnmatchedRule`), whose `str()` is
   an aligned text report.
+- `Graticule.check()`, which checks every key at every cell in scope by brute force and returns
+  a `CheckReport` of gaps, ambiguities, dead rules (warnings: rules selected nowhere in the
+  space), references with no resolver, and references a resolver's `validate()` rejects. It checks the whole space on an unbound engine,
+  only the ambient and bound cells on a bound one, and accepts a slice such as
+  `check(env="production")`. It never calls a resolver's `resolve()`, so it needs no credentials.

@@ -3,6 +3,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from graticule.ambient import ambient_from_env
+from graticule.check import Ambiguity, CheckReport, DeadRule, Gap, InvalidRef, UnknownScheme
 from graticule.engine import Graticule
 from graticule.errors import (
     AmbientOverrideError,
@@ -32,14 +33,19 @@ except PackageNotFoundError:  # pragma: no cover - only when running from an uni
 
 __all__ = [
     "AmbientOverrideError",
+    "Ambiguity",
     "AmbiguityError",
     "BeatenRule",
+    "CheckReport",
+    "DeadRule",
     "Dimension",
     "DuplicateSchemeError",
     "Explanation",
+    "Gap",
     "Graticule",
     "GraticuleError",
     "IncompleteQueryError",
+    "InvalidRef",
     "Outcome",
     "Query",
     "RebindError",
@@ -56,6 +62,7 @@ __all__ = [
     "UndefinedError",
     "UnknownDimensionError",
     "UnknownKeyError",
+    "UnknownScheme",
     "UnknownSchemeError",
     "UnmatchedRule",
     "__version__",

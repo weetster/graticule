@@ -7,7 +7,7 @@ resolvers: they are user code, registered explicitly with ``resolvers=[...]``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Any, Generic, NamedTuple, NoReturn, Protocol, TypeVar
 
@@ -34,7 +34,7 @@ class Resolver(Protocol):
     - ``sensitive: bool``, default ``True``. The results of a sensitive resolver are wrapped in
       :class:`Secret`, so they are masked when printed.
     - ``validate(ref) -> None``, which checks a reference statically, with no I/O, and raises
-      to reject it. ``check()`` will call it; :meth:`Graticule.resolve` does not.
+      to reject it. :meth:`Graticule.check` calls it; :meth:`Graticule.resolve` does not.
 
     Both are read once, when the engine is built; changing them afterwards has no effect.
 
@@ -107,10 +107,12 @@ class Secret(Generic[T]):
 
 
 class Registered(NamedTuple):
-    """A registered resolver and its sensitivity, both read once when the engine is built."""
+    """A registered resolver, its sensitivity and its ``validate`` method (``None`` if it has
+    none), all read once when the engine is built."""
 
     resolver: Resolver
     sensitive: bool
+    validate: Callable[[Ref], object] | None = None
 
     # A resolver's repr may hold credentials; name it by class only.
     def __repr__(self) -> str:
@@ -180,4 +182,4 @@ def _register(resolver: Any) -> Registered | str:
     validate = getattr(resolver, "validate", None)
     if validate is not None and not callable(validate):
         return f"for scheme {scheme!r} has a 'validate' that is not callable"
-    return Registered(resolver, sensitive)
+    return Registered(resolver, sensitive, validate)
