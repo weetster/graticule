@@ -472,6 +472,42 @@ cannot drift apart. An explanation holds copies of the rules, like `AmbiguityErr
 fields are fixed, but a list or mapping value inside a rule is not frozen, and equality ignores
 rules' sources, as `Rule`'s does.
 
+## Checking
+
+### D31. What counts as dead, and which references `check()` examines
+
+*Decided in #8.*
+
+DESIGN.md §7 defined a dead rule as one that "never wins in any cell", which leaves two cases
+open. A rule that only ever ties never wins, but calling it dead would be wrong: it is one of the
+rules the author meant, and the fix (a rule for the intersection) is the one the ambiguity already
+suggests. So a rule is dead only if it is never *maximal*. A rule that matches no cell in scope
+never wins either, but on a bound engine that would report every staging rule as dead when
+checking production, burying the real warnings. So a dead rule must match at least one cell in
+scope. On an unbound engine every rule matches some cell, so there a dead rule is exactly one that
+more specific rules beat everywhere.
+
+References are checked only in rules that are maximal somewhere in scope: the rules a lookup in
+scope can select, counting those that tie, since one of them will win once the tie is settled.
+Checking every rule would make a
+production check fail over a staging-only scheme whose resolver the production process doesn't
+register, and would let a dead rule (a warning) make `ok` false. `validate()` runs once per rule,
+not once per cell, since it sees only the reference. It is read at registration with the other
+optional members (D26) and kept on `Registered`.
+
+`InvalidRef.error` is text (the exception's type and message), not the exception object. An
+exception holds its traceback, and through it the frames and locals of the resolver, which a
+report that is kept, compared or pickled should not carry. `validate()` is static and sees only
+the reference, so its message, unlike `resolve()`'s (D28), cannot quote fetched data and is shown.
+Only `Exception` is caught, as in `resolve()`.
+
+Findings are small frozen dataclasses (`Gap`, `Ambiguity`, `DeadRule`, `UnknownScheme`,
+`InvalidRef`) rather than the plain tuples §7 sketched, so they can be read by name, carry their
+own `str()`, and can change shape when results are collapsed into regions (#9) without breaking
+positional unpacking. The slice is validated by the same code as `bind()`, with a `check:` prefix
+in messages, and the report records the resulting `scope`. The check is brute force as §7 says:
+about 0.3 s for 2,048 cells × 30 keys × 10 rules.
+
 ## Project
 
 ### D17. Licensing and contributions: Apache-2.0 with a DCO

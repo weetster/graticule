@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import copy
+import itertools
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, NoReturn
 
+from graticule.check import (
+    Ambiguity,
+    CheckReport,
+    DeadRule,
+    Gap,
+    InvalidRef,
+    UnknownScheme,
+)
 from graticule.errors import (
     AmbientOverrideError,
     AmbiguityError,
@@ -241,13 +250,74 @@ class Graticule:
         )
         return Explanation(key, cell, winners, beaten, unmatched)
 
+    def check(self, /, **slice: str) -> CheckReport:
+        """Check every key at every cell in scope, by brute force (DESIGN.md §7).
+
+        The scope is every cell consistent with the engine's fixed coordinates and ``slice``: the
+        whole space on an unbound engine. ``slice`` is validated as :meth:`bind` validates it, so
+        it cannot set an ambient or bound dimension. No resolver's ``resolve`` is called; each
+        reference a rule in scope can select is checked against the registered schemes and, if
+        its resolver has one, the resolver's ``validate``.
+        """
+        self._check_coordinates("check: ", slice)
+        given = {**self._fixed, **slice}
+        dimensions = self._schema.dimensions
+        scope = {name: given[name] for name in dimensions if name in given}
+        axes = [(given[n],) if n in given else d.values for n, d in dimensions.items()]
+        cells = [dict(zip(dimensions, values, strict=True)) for values in itertools.product(*axes)]
+
+        copies: dict[int, Rule] = {}
+
+        def copy_of(rule: Rule) -> Rule:
+            if id(rule) not in copies:
+                copies[id(rule)] = _copy_rule(rule)
+            return copies[id(rule)]
+
+        gaps: list[Gap] = []
+        ambiguities: list[Ambiguity] = []
+        dead: list[DeadRule] = []
+        unknown: list[UnknownScheme] = []
+        invalid: list[InvalidRef] = []
+        for key, rules in self._rules.items():
+            matched: set[int] = set()
+            selectable: set[int] = set()
+            for cell in cells:
+                matching, maximal = _maximal(rules, cell)
+                matched.update(id(rule) for rule, _ in matching)
+                selectable.update(id(rule) for rule, _ in maximal)
+                if not maximal:
+                    gaps.append(Gap(key, cell))
+                elif len(maximal) > 1:
+                    ambiguities.append(Ambiguity(key, cell, tuple(copy_of(r) for r, _ in maximal)))
+            for rule, _ in rules:
+                if id(rule) not in selectable:
+                    # A rule that matches nothing in scope is outside it, not dead.
+                    if id(rule) in matched:
+                        dead.append(DeadRule(key, copy_of(rule)))
+                    continue
+                if not isinstance(rule.value, Ref):
+                    continue
+                entry = self._resolvers.get(rule.value.scheme)
+                if entry is None:
+                    unknown.append(UnknownScheme(key, copy_of(rule), rule.value.scheme))
+                    continue
+                if entry.validate is None:
+                    continue
+                try:
+                    entry.validate(rule.value)
+                except Exception as exc:
+                    invalid.append(InvalidRef(key, copy_of(rule), _describe_error(exc)))
+        return CheckReport(
+            scope, tuple(gaps), tuple(ambiguities), tuple(dead), tuple(unknown), tuple(invalid)
+        )
+
     def bind(self, /, **declared: str) -> Graticule:
         """Return a view of this engine with the given dimensions fixed as well.
 
         A view cannot set a dimension that is already fixed: an ambient one raises
         :class:`AmbientOverrideError` and a bound one raises :class:`RebindError`.
         """
-        self._check_coordinates(None, declared)
+        self._check_coordinates("bind: ", declared)
         bound = {**self._bound, **declared}
         fixed = {**self._fixed, **declared}
         order = list(self._schema.dimensions)
@@ -268,7 +338,7 @@ class Graticule:
         """Validate a lookup and return its full cell, in schema dimension order."""
         if key not in self._rules:
             raise UnknownKeyError(f"unknown key {key!r}")
-        self._check_coordinates(key, declared)
+        self._check_coordinates(f"{key}: ", declared)
         given = {**self._fixed, **declared}
         missing = [name for name in self._schema.dimensions if name not in given]
         if missing:
@@ -279,9 +349,8 @@ class Graticule:
             )
         return {name: given[name] for name in self._schema.dimensions}
 
-    def _check_coordinates(self, key: str | None, declared: Mapping[str, str]) -> None:
-        """Check names and values passed to resolve() or bind(), worst problem first."""
-        prefix = f"{key}: " if key is not None else "bind: "
+    def _check_coordinates(self, prefix: str, declared: Mapping[str, str]) -> None:
+        """Check names and values passed to a lookup, bind() or check(), worst problem first."""
         dimensions = self._schema.dimensions
 
         unknown = [n for n in declared if n not in dimensions]
@@ -431,6 +500,11 @@ def _type_name(exc: BaseException) -> str:
     return (
         cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
     )
+
+
+def _describe_error(exc: Exception) -> str:
+    message = str(exc)
+    return f"{_type_name(exc)}: {message}" if message else _type_name(exc)
 
 
 def _names(names: Sequence[str]) -> str:

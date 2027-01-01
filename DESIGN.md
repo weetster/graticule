@@ -290,17 +290,33 @@ brute force is easier to trust than clever pairwise analysis.
 
 ```python
 report = g.check()
-report.ok            # bool
-report.gaps          # [(key, cell)]               no rule matches
-report.ambiguities   # [(key, cell, [rules])]      several maximal rules
-report.dead_rules    # [(key, rule)]               never wins in any cell
-report.unknown_schemes  # [(key, rule, scheme)]    no resolver registered
-report.invalid_refs  # [(key, rule, error)]        resolver.validate() rejected it
+report.ok               # bool: no errors (dead rules are only warnings)
+report.scope            # the fixed coordinates: ambient, bound and the slice
+report.gaps             # Gap(key, cell)                 no rule matches
+report.ambiguities      # Ambiguity(key, cell, rules)    several maximal rules
+report.dead_rules       # DeadRule(key, rule)            matches but never wins or ties
+report.unknown_schemes  # UnknownScheme(key, rule, scheme)  no resolver registered
+report.invalid_refs     # InvalidRef(key, rule, error)   resolver.validate() rejected it
 ```
 
-- On a bound engine, `check()` covers only the cells consistent with the ambient values. On an unbound
-  engine it covers the whole space. `check(env="production")` restricts to a slice.
+- On a bound engine, `check()` covers only the cells consistent with the ambient (and bound)
+  values. On an unbound engine it covers the whole space. `check(env="production")` restricts to a
+  slice; the slice is validated as `bind()` validates its arguments, so it cannot set an ambient or
+  already bound dimension.
 - `check()` never calls `Resolver.resolve()` and needs no credentials, so it runs in CI.
+- A rule is **dead** when it matches at least one cell in scope but is not maximal in any of them.
+  A rule that only ties is not dead (the tie is reported as an ambiguity), and a rule that matches
+  no cell in scope, such as a staging rule on a production engine, is outside the scope rather
+  than dead.
+- References are checked only in rules that can be selected somewhere in scope (maximal in at
+  least one cell): each must have a registered resolver, and the resolver's `validate()`, if it
+  has one, is called once per rule. `error` is the exception's type and message as text, e.g.
+  `"ValueError: vault refs must be 'path#field'"`; an exception that is not an `Exception`
+  propagates.
+- Findings are immutable and ordered by key (document order), then by cell (schema order of
+  dimensions and values) or by rule (document order). Their rules are copies, like an
+  `Explanation`'s. `report.errors` and `report.warnings` list every error and every warning, and
+  `str(report)` is a text report, one finding per line.
 - Reports collapse repetitive results (e.g. a gap across every `component` value is reported once as a
   region, not once per cell).
 - A CLI wraps it: `graticule check graticule.yaml` exits non-zero on failure.
@@ -456,7 +472,7 @@ class Graticule:
     def resolve(self, key: str, /, **declared) -> Any: ...
     def bind(self, /, **declared) -> "Graticule": ...
     def explain(self, key: str, /, **declared) -> Explanation: ...
-    def check(self, **slice) -> CheckReport: ...
+    def check(self, /, **slice) -> CheckReport: ...
 
     @property
     def dimensions(self) -> Mapping[str, Dimension]: ...
